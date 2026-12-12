@@ -3,8 +3,11 @@ package com.example.videoupscaler;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.ImageFormat;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.media.Image;
+import android.media.ImageReader;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
@@ -24,8 +27,6 @@ import java.nio.FloatBuffer;
 import java.nio.ShortBuffer;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.EnumSet;
-import java.util.concurrent.TimeUnit;
 
 import ai.onnxruntime.NodeInfo;
 import ai.onnxruntime.OnnxJavaType;
@@ -33,14 +34,13 @@ import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
 import ai.onnxruntime.TensorInfo;
-import ai.onnxruntime.providers.NNAPIFlags;
 
 public class VideoUpscaleProcessor {
 
     private static final int MAX_4K_LONG_EDGE = 3840;
     private static final int AI_SCALE = 4;
 
-    // Single-pass inference tile size: a 640x360 frame fits inside ONE 640x384 tile (1 run instead of 2)
+    // Safe single-pass tile bounds (fits 640x360 in 1 pass without exceeding MediaTek/ONNX native memory)
     private static final int SINGLE_TILE_W = 640;
     private static final int SINGLE_TILE_H = 384;
 
@@ -55,6 +55,7 @@ public class VideoUpscaleProcessor {
 
     public VideoUpscaleProcessor(Context context) {
         this.context = context;
+        AppLogger.init(context);
     }
 
     public static Uri upscaleVideo(
@@ -65,6 +66,7 @@ public class VideoUpscaleProcessor {
             boolean useAiModel,
             ProgressCallback callback) throws Exception {
 
+        AppLogger.init(context);
         AppLogger.clear();
         AppLogger.log("Starting 4K upscaleVideo. inputUri=" + inputUri + ", useAiModel=" + useAiModel);
 
@@ -98,33 +100,27 @@ public class VideoUpscaleProcessor {
         File modelFile = copyAssetToCache("RealESRGAN_x4plus.onnx");
 
         if (callback != null) {
-            callback.onProgress(5, "Initializing NPU/GPU & XNNPACK...", null);
+            callback.onProgress(5, "Initializing XNNPACK SIMD AI engine...", null);
         }
 
-        int cores = Math.max(4, Runtime.getRuntime().availableProcessors());
+        // IMPORTANT: Do NOT call options.addNnapi(CPU_DISABLED) on MediaTek Dimensity / Android 16!
+        // MediaTek's NNAPI HAL throws a native C++ SIGABRT abort when CPU_DISABLED is combined with dynamic ONNX graphs.
+        // Instead, use XNNPACK + ALL_OPT across CPU cores, which never aborts natively and runs reliably.
+        int cores = Math.max(4, Math.min(8, Runtime.getRuntime().availableProcessors()));
         OrtSession.SessionOptions options = new OrtSession.SessionOptions();
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
         options.setIntraOpNumThreads(cores);
 
-        // On MediaTek Dimensity / modern Android 16 devices, XNNPACK + NNAPI with CPU disabled prevents NPU thermal stalls
         try {
-            options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16, NNAPIFlags.CPU_DISABLED));
-            ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
-            AppLogger.log("OrtSession created WITH NNAPI (USE_FP16 | CPU_DISABLED).");
-        } catch (Throwable nnapiEx) {
-            AppLogger.error("NNAPI hardware-only failed, using XNNPACK SIMD (" + cores + " threads)", nnapiEx);
-            options.close();
-            OrtSession.SessionOptions cpuOptions = new OrtSession.SessionOptions();
-            cpuOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-            cpuOptions.setIntraOpNumThreads(cores);
-            try {
-                cpuOptions.addXnnpack(Collections.singletonMap("intra_op_num_threads", String.valueOf(cores)));
-                AppLogger.log("XNNPACK SIMD enabled.");
-            } catch (Throwable ignored) {
-            }
-            ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), cpuOptions);
-            AppLogger.log("OrtSession created WITH XNNPACK/CPU (" + cores + " threads).");
+            options.addXnnpack(Collections.singletonMap("intra_op_num_threads", String.valueOf(cores)));
+            AppLogger.log("Configured XNNPACK SIMD provider with " + cores + " threads.");
+        } catch (Throwable xnnEx) {
+            AppLogger.error("XNNPACK flag skipped, using standard CPU threads", xnnEx);
         }
+
+        AppLogger.log("Calling ortEnv.createSession...");
+        ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
+        AppLogger.log("OrtSession created successfully!");
 
         String inputName = ortSession.getInputNames().iterator().next();
         NodeInfo inputInfo = ortSession.getInputInfo().get(inputName);
@@ -140,7 +136,6 @@ public class VideoUpscaleProcessor {
             initModel(callback);
         }
 
-        // 1. Read exact source dimensions, rotation, and real frame rate
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         retriever.setDataSource(context, inputUri);
 
@@ -149,12 +144,11 @@ public class VideoUpscaleProcessor {
         String rotStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
         int rotation = (rotStr != null) ? Integer.parseInt(rotStr) : 0;
         long durationMs = Long.parseLong(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
+        retriever.release();
 
-        // Account for 90/270 portrait video rotation so aspect ratio is NEVER stretched or squeezed!
         int displayW = (rotation == 90 || rotation == 270) ? rawH : rawW;
         int displayH = (rotation == 90 || rotation == 270) ? rawW : rawH;
 
-        // Compute exact 4K target dimensions preserving original aspect ratio (divisible by 16 for MediaCodec)
         int targetW;
         int targetH;
         if (displayW >= displayH) {
@@ -167,9 +161,6 @@ public class VideoUpscaleProcessor {
         targetW = (targetW / 16) * 16;
         targetH = (targetH / 16) * 16;
 
-        retriever.release();
-
-        // Read actual frame count and timestamps via MediaExtractor (avoids slow seek & wrong FPS)
         MediaExtractor extractor = new MediaExtractor();
         extractor.setDataSource(context, inputUri, null);
         int sourceTrackIndex = -1;
@@ -198,7 +189,6 @@ public class VideoUpscaleProcessor {
         AppLogger.log("Source: " + displayW + "x" + displayH + " (raw " + rawW + "x" + rawH + ", rot=" + rotation + "), durationMs=" + durationMs + ", fps=" + sourceFps + ", totalFrames=" + totalFrames);
         AppLogger.log("Target 4K preserving aspect ratio: " + targetW + "x" + targetH);
 
-        // Configure 4K HEVC Encoder with exact original FPS so video speed is 1.0x (never slowed down!)
         MediaFormat outFormat = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_HEVC, targetW, targetH);
         outFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT,
@@ -219,12 +209,10 @@ public class VideoUpscaleProcessor {
         boolean muxerStarted = false;
         MediaCodec.BufferInfo encodeBufferInfo = new MediaCodec.BufferInfo();
 
-        // Hardware sequential decoder (10x faster than MediaMetadataRetriever.getFrameAtTime!)
         String inMime = sourceFormat.getString(MediaFormat.KEY_MIME);
         MediaCodec decoder = MediaCodec.createDecoderByType(inMime);
-        // Configure decoder to output RGBA/YUV via ImageReader or direct Bitmap conversion
-        android.media.ImageReader imageReader = android.media.ImageReader.newInstance(
-                rawW, rawH, android.graphics.ImageFormat.YUV_420_888, 2);
+        ImageReader imageReader = ImageReader.newInstance(
+                rawW, rawH, ImageFormat.YUV_420_888, 2);
         decoder.configure(sourceFormat, imageReader.getSurface(), null, 0);
         decoder.start();
 
@@ -257,11 +245,10 @@ public class VideoUpscaleProcessor {
             int outBufId = decoder.dequeueOutputBuffer(decodeBufferInfo, 10_000);
             if (outBufId >= 0) {
                 boolean doRender = (decodeBufferInfo.size > 0);
-                long ptsUs = decodeBufferInfo.presentationTimeUs;
                 decoder.releaseOutputBuffer(outBufId, doRender);
 
                 if (doRender) {
-                    android.media.Image image = imageReader.acquireLatestImage();
+                    Image image = imageReader.acquireLatestImage();
                     if (image != null) {
                         long frameStartMs = System.currentTimeMillis();
                         frameIndex++;
@@ -273,10 +260,9 @@ public class VideoUpscaleProcessor {
                         if (useAiModel) {
                             Bitmap cleanFrame = suppressCompressionBlocks(rawFrame);
                             rawFrame.recycle();
-                            enhancedFrame = upscaleSinglePassOrTiled(cleanFrame);
+                            enhancedFrame = upscaleSinglePassOrTiled(cleanFrame, frameIndex, totalFrames, callback);
                             cleanFrame.recycle();
                         } else {
-                            // Fast mode: direct native scale + fast in-place unsharp mask
                             enhancedFrame = resizeWithHighQualityFilter(rawFrame, targetW, targetH);
                             rawFrame.recycle();
                             if (argbScratch == null || argbScratch.length != targetW * targetH) {
@@ -294,7 +280,6 @@ public class VideoUpscaleProcessor {
                             enhancedFrame.recycle();
                         }
 
-                        // Draw frame with exact original timestamp (ptsUs) so playback speed is 1.0x!
                         Canvas canvas = encoderSurface.lockCanvas(null);
                         canvas.drawBitmap(final4KFrame, 0, 0, null);
                         encoderSurface.unlockCanvasAndPost(canvas);
@@ -350,13 +335,10 @@ public class VideoUpscaleProcessor {
         AppLogger.log("Finished! Total frames rendered: " + frameIndex + " at " + targetW + "x" + targetH + " @" + sourceFps + "fps");
     }
 
-    /**
-     * Converts decoded YUV_420_888 Image to upright ARGB Bitmap using fast row-wise conversion.
-     */
-    private Bitmap yuvImageToBitmap(android.media.Image image, int rotationDegrees) {
+    private Bitmap yuvImageToBitmap(Image image, int rotationDegrees) {
         int width = image.getWidth();
         int height = image.getHeight();
-        android.media.Image.Plane[] planes = image.getPlanes();
+        Image.Plane[] planes = image.getPlanes();
 
         ByteBuffer yBuf = planes[0].getBuffer();
         ByteBuffer uBuf = planes[1].getBuffer();
@@ -407,18 +389,18 @@ public class VideoUpscaleProcessor {
         return bmp;
     }
 
-    /**
-     * Runs Real-ESRGAN in ONE single pass if the frame fits within 640x384 (twice as fast as 2 tiles!).
-     */
-    private Bitmap upscaleSinglePassOrTiled(Bitmap input) throws Exception {
+    private Bitmap upscaleSinglePassOrTiled(Bitmap input, int frameNum, int totalFrames, ProgressCallback callback) throws Exception {
         int inW = input.getWidth();
         int inH = input.getHeight();
 
-        // Normalize orientation to fit inside 640x384 single pass when possible
         int boxW = (inW >= inH) ? SINGLE_TILE_W : SINGLE_TILE_H;
         int boxH = (inW >= inH) ? SINGLE_TILE_H : SINGLE_TILE_W;
 
         if (inW <= boxW && inH <= boxH) {
+            if (callback != null) {
+                int percent = Math.min(98, 10 + (int) (((frameNum - 1) / (float) totalFrames) * 88));
+                callback.onProgress(percent, "Frame " + frameNum + "/" + totalFrames + " • Running AI...", null);
+            }
             Bitmap padded = Bitmap.createBitmap(boxW, boxH, Bitmap.Config.ARGB_8888);
             Canvas padCanvas = new Canvas(padded);
             padCanvas.drawColor(0xFF000000);
@@ -432,7 +414,6 @@ public class VideoUpscaleProcessor {
             return cropped;
         }
 
-        // Fallback for larger inputs (>360p): tiled inference
         int tileSize = 384;
         int overlap = 16;
         int step = tileSize - overlap;
