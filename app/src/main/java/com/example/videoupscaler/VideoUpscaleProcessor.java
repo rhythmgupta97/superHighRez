@@ -248,16 +248,16 @@ public class VideoUpscaleProcessor {
 
         OnnxTensor inputTensor;
         if (isFloat16Input) {
-            ShortBuffer fp16Buffer = ByteBuffer.allocateDirect(3 * area * 2)
-                    .order(ByteOrder.nativeOrder()).asShortBuffer();
+            ByteBuffer byteBuffer = ByteBuffer.allocateDirect(3 * area * 2).order(ByteOrder.nativeOrder());
+            ShortBuffer fp16Buffer = byteBuffer.asShortBuffer();
             for (int i = 0; i < area; i++) {
                 int pixel = pixels[i];
                 fp16Buffer.put(i, floatToFloat16(((pixel >> 16) & 0xFF) / 255.0f));
                 fp16Buffer.put(area + i, floatToFloat16(((pixel >> 8) & 0xFF) / 255.0f));
                 fp16Buffer.put(2 * area + i, floatToFloat16((pixel & 0xFF) / 255.0f));
             }
-            fp16Buffer.rewind();
-            inputTensor = OnnxTensor.createTensor(ortEnv, fp16Buffer, shape, OnnxJavaType.FLOAT16);
+            byteBuffer.rewind();
+            inputTensor = OnnxTensor.createTensor(ortEnv, byteBuffer, shape, OnnxJavaType.FLOAT16);
         } else {
             FloatBuffer fp32Buffer = FloatBuffer.allocate(3 * area);
             for (int i = 0; i < area; i++) {
