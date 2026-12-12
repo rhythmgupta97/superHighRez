@@ -10,9 +10,9 @@ import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -30,7 +30,11 @@ public class AppLogger {
 
     public static synchronized void init(Context context) {
         if (persistentLogFile == null && context != null) {
-            persistentLogFile = new File(context.getCacheDir(), "last_session_log.txt");
+            File dir = context.getExternalFilesDir(null);
+            if (dir == null) {
+                dir = context.getCacheDir();
+            }
+            persistentLogFile = new File(dir, "last_session_log.txt");
         }
     }
 
@@ -54,18 +58,19 @@ public class AppLogger {
 
     private static void appendToDisk(String text) {
         if (persistentLogFile == null) return;
-        try (FileWriter fw = new FileWriter(persistentLogFile, true)) {
-            fw.write(text);
-            fw.flush();
+        try (FileOutputStream fos = new FileOutputStream(persistentLogFile, true)) {
+            fos.write(text.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            FileDescriptor fd = fos.getFD();
+            if (fd != null) {
+                fd.sync();
+            }
         } catch (Throwable ignored) {
         }
     }
 
     public static synchronized String getLogs() {
-        if (LOG_BUFFER.length() > 0) {
-            return LOG_BUFFER.toString();
-        }
-        if (persistentLogFile != null && persistentLogFile.exists()) {
+        if (persistentLogFile != null && persistentLogFile.exists() && persistentLogFile.length() > 0) {
             StringBuilder sb = new StringBuilder();
             try (BufferedReader br = new BufferedReader(new FileReader(persistentLogFile))) {
                 String line;
@@ -74,16 +79,20 @@ public class AppLogger {
                 }
             } catch (Throwable ignored) {
             }
-            return sb.toString();
+            if (sb.length() > 0) {
+                return sb.toString();
+            }
         }
-        return "";
+        return LOG_BUFFER.toString();
     }
 
     public static synchronized void clear() {
         LOG_BUFFER.setLength(0);
         if (persistentLogFile != null && persistentLogFile.exists()) {
-            try (FileWriter fw = new FileWriter(persistentLogFile, false)) {
-                fw.write("");
+            try (FileOutputStream fos = new FileOutputStream(persistentLogFile, false)) {
+                fos.write(new byte[0]);
+                fos.flush();
+                fos.getFD().sync();
             } catch (Throwable ignored) {
             }
         }
