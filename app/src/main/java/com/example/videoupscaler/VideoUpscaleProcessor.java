@@ -3,8 +3,6 @@ package com.example.videoupscaler;
 import android.content.ContentValues;
 import android.content.Context;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Rect;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
@@ -15,7 +13,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
-import android.view.Surface;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -43,10 +40,16 @@ public class VideoUpscaleProcessor {
         String durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
         String widthStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
         String heightStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+        String rotationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
 
         long durationMs = durationStr != null ? Long.parseLong(durationStr) : 1000L;
-        int srcWidth = widthStr != null ? Integer.parseInt(widthStr) : 640;
-        int srcHeight = heightStr != null ? Integer.parseInt(heightStr) : 360;
+        int rawWidth = widthStr != null ? Integer.parseInt(widthStr) : 640;
+        int rawHeight = heightStr != null ? Integer.parseInt(heightStr) : 360;
+        int rotation = rotationStr != null ? Integer.parseInt(rotationStr) : 0;
+
+        // getFrameAtTime returns frames already rotated to display orientation
+        int srcWidth = (rotation == 90 || rotation == 270) ? rawHeight : rawWidth;
+        int srcHeight = (rotation == 90 || rotation == 270) ? rawWidth : rawHeight;
 
         int outWidth = alignTo16(srcWidth * scaleFactor);
         int outHeight = alignTo16(srcHeight * scaleFactor);
@@ -56,14 +59,13 @@ public class VideoUpscaleProcessor {
         File tempVideoFile = new File(context.getCacheDir(), "upscaled_temp_" + System.currentTimeMillis() + ".mp4");
 
         MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outWidth, outHeight);
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
         format.setInteger(MediaFormat.KEY_BIT_RATE, outWidth * outHeight * 6);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 
         MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        Surface inputSurface = encoder.createInputSurface();
         encoder.start();
 
         MediaMuxer muxer = new MediaMuxer(tempVideoFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
@@ -87,6 +89,7 @@ public class VideoUpscaleProcessor {
 
         MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
         long frameStepUs = 1_000_000L / fps;
+        long maxVideoPtsUs = durationMs * 1000L;
 
         for (int frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
             long ptsUs = frameIdx * frameStepUs;
@@ -98,39 +101,103 @@ public class VideoUpscaleProcessor {
             Bitmap upscaled = engine.upscaleFrame(frame, scaleFactor, useAiModel);
             frame.recycle();
 
-            Canvas surfaceCanvas = inputSurface.lockCanvas(null);
-            surfaceCanvas.drawBitmap(upscaled, null, new Rect(0, 0, outWidth, outHeight), null);
-            inputSurface.unlockCanvasAndPost(surfaceCanvas);
+            Bitmap exactSize = (upscaled.getWidth() == outWidth && upscaled.getHeight() == outHeight)
+                    ? upscaled
+                    : Bitmap.createScaledBitmap(upscaled, outWidth, outHeight, true);
+            if (exactSize != upscaled) {
+                upscaled.recycle();
+            }
+
+            byte[] yuvData = bitmapToNV12(exactSize, outWidth, outHeight);
+
+            int inputBufferIndex = encoder.dequeueInputBuffer(10000);
+            if (inputBufferIndex >= 0) {
+                ByteBuffer inputBuffer = encoder.getInputBuffer(inputBufferIndex);
+                if (inputBuffer != null) {
+                    inputBuffer.clear();
+                    inputBuffer.put(yuvData);
+                    encoder.queueInputBuffer(inputBufferIndex, 0, yuvData.length, ptsUs, 0);
+                }
+            }
 
             int percent = (int) (((frameIdx + 1) / (float) totalFrames) * 90);
-            Bitmap previewCopy = upscaled.copy(Bitmap.Config.ARGB_8888, false);
-            upscaled.recycle();
+            Bitmap previewCopy = exactSize.copy(Bitmap.Config.ARGB_8888, false);
+            exactSize.recycle();
 
             if (callback != null) {
                 callback.onProgress(percent, "Upscaling frame " + (frameIdx + 1) + " / " + totalFrames, previewCopy);
             }
 
-            videoTrackIndex = drainEncoder(encoder, muxer, bufferInfo, videoTrackIndex, muxerStarted, false);
-            if (videoTrackIndex != -1 && !muxerStarted) {
-                muxerStarted = true;
+            // Drain encoder and start muxer once output format is ready
+            while (true) {
+                int outIndex = encoder.dequeueOutputBuffer(bufferInfo, 5000);
+                if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    break;
+                } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (!muxerStarted) {
+                        videoTrackIndex = muxer.addTrack(encoder.getOutputFormat());
+                        muxer.start();
+                        muxerStarted = true;
+                    }
+                } else if (outIndex >= 0) {
+                    ByteBuffer encodedData = encoder.getOutputBuffer(outIndex);
+                    if (encodedData != null && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
+                        encodedData.position(bufferInfo.offset);
+                        encodedData.limit(bufferInfo.offset + bufferInfo.size);
+                        muxer.writeSampleData(videoTrackIndex, encodedData, bufferInfo);
+                    }
+                    encoder.releaseOutputBuffer(outIndex, false);
+                }
             }
         }
 
-        encoder.signalEndOfInputStream();
-        videoTrackIndex = drainEncoder(encoder, muxer, bufferInfo, videoTrackIndex, muxerStarted, true);
+        // Signal End-Of-Stream with explicit final timestamp
+        int eosInputIndex = encoder.dequeueInputBuffer(10000);
+        if (eosInputIndex >= 0) {
+            encoder.queueInputBuffer(eosInputIndex, 0, 0, totalFrames * frameStepUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+        }
 
+        while (true) {
+            int outIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000);
+            if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                continue;
+            } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (!muxerStarted) {
+                    videoTrackIndex = muxer.addTrack(encoder.getOutputFormat());
+                    muxer.start();
+                    muxerStarted = true;
+                }
+            } else if (outIndex >= 0) {
+                ByteBuffer encodedData = encoder.getOutputBuffer(outIndex);
+                if (encodedData != null && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
+                    encodedData.position(bufferInfo.offset);
+                    encodedData.limit(bufferInfo.offset + bufferInfo.size);
+                    muxer.writeSampleData(videoTrackIndex, encodedData, bufferInfo);
+                }
+                encoder.releaseOutputBuffer(outIndex, false);
+                if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    break;
+                }
+            }
+        }
+
+        // Write audio samples bounded strictly to the video's duration
         if (sourceAudioTrack != -1 && muxerStarted) {
             if (callback != null) {
                 callback.onProgress(95, "Merging original audio track...", null);
             }
+            audioExtractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
             ByteBuffer audioBuf = ByteBuffer.allocate(256 * 1024);
             MediaCodec.BufferInfo audioInfo = new MediaCodec.BufferInfo();
             while (true) {
                 int sampleSize = audioExtractor.readSampleData(audioBuf, 0);
                 if (sampleSize < 0) break;
+                long sampleTime = audioExtractor.getSampleTime();
+                if (sampleTime > maxVideoPtsUs) break;
+
                 audioInfo.offset = 0;
                 audioInfo.size = sampleSize;
-                audioInfo.presentationTimeUs = audioExtractor.getSampleTime();
+                audioInfo.presentationTimeUs = sampleTime;
                 audioInfo.flags = audioExtractor.getSampleFlags();
                 muxer.writeSampleData(audioTrackIndex, audioBuf, audioInfo);
                 audioExtractor.advance();
@@ -151,75 +218,5 @@ public class VideoUpscaleProcessor {
         return savedUri;
     }
 
-    private static int drainEncoder(
-            MediaCodec encoder,
-            MediaMuxer muxer,
-            MediaCodec.BufferInfo bufferInfo,
-            int videoTrackIndex,
-            boolean muxerStarted,
-            boolean endOfStream
-    ) {
-        final int TIMEOUT_US = 10000;
-        while (true) {
-            int outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, TIMEOUT_US);
-            if (outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                if (!endOfStream) break;
-            } else if (outputBufferIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                MediaFormat newFormat = encoder.getOutputFormat();
-                videoTrackIndex = muxer.addTrack(newFormat);
-                muxer.start();
-                muxerStarted = true;
-            } else if (outputBufferIndex >= 0) {
-                ByteBuffer encodedData = encoder.getOutputBuffer(outputBufferIndex);
-                if (encodedData != null && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
-                    encodedData.position(bufferInfo.offset);
-                    encodedData.limit(bufferInfo.offset + bufferInfo.size);
-                    muxer.writeSampleData(videoTrackIndex, encodedData, bufferInfo);
-                }
-                encoder.releaseOutputBuffer(outputBufferIndex, false);
-                if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    break;
-                }
-            }
-        }
-        return videoTrackIndex;
-    }
-
-    private static Uri saveToMediaStore(Context context, File videoFile) throws Exception {
-        String fileName = "Upscaled_AI_" + System.currentTimeMillis() + ".mp4";
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
-        values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/AIVideoUpscaler");
-            values.put(MediaStore.Video.Media.IS_PENDING, 1);
-        }
-
-        Uri collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
-        Uri itemUri = context.getContentResolver().insert(collection, values);
-        if (itemUri == null) {
-            throw new IllegalStateException("Failed to create MediaStore entry");
-        }
-
-        try (OutputStream out = context.getContentResolver().openOutputStream(itemUri);
-             FileInputStream in = new FileInputStream(videoFile)) {
-            byte[] buf = new byte[8192];
-            int len;
-            while ((len = in.read(buf)) > 0) {
-                out.write(buf, 0, len);
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            values.clear();
-            values.put(MediaStore.Video.Media.IS_PENDING, 0);
-            context.getContentResolver().update(itemUri, values, null, null);
-        }
-
-        return itemUri;
-    }
-
-    private static int alignTo16(int value) {
-        return (value + 15) & ~15;
-    }
-}
+    private static byte[] bitmapToNV12(Bitmap bitmap, int width, int height) {
+        int[] argb = new int[width * height];
