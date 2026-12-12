@@ -1,8 +1,10 @@
 package com.example.videoupscaler;
 
-import android.content.ContentValues;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
@@ -10,267 +12,282 @@ import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
 import android.net.Uri;
-import android.os.Build;
-import android.os.Environment;
-import android.provider.MediaStore;
+import android.view.Surface;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.OutputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
+import java.util.Collections;
+
+import ai.onnxruntime.OnnxTensor;
+import ai.onnxruntime.OrtEnvironment;
+import ai.onnxruntime.OrtSession;
 
 public class VideoUpscaleProcessor {
 
+    private static final int TARGET_4K_WIDTH = 3840;
+    private static final int TARGET_4K_HEIGHT = 2160;
+    private static final int TILE_SIZE = 256;     // Safe size for mobile GPU memory
+    private static final int TILE_OVERLAP = 16;   // Prevents visible grid seams
+    private static final int AI_SCALE = 4;        // Real-ESRGAN x4 scale factor
+
+    private final Context context;
+    private OrtEnvironment ortEnv;
+    private OrtSession ortSession;
+
     public interface ProgressCallback {
-        void onProgress(int percent, String status, Bitmap latestFrame);
+        void onProgress(int percent, String status);
     }
 
-    public static Uri upscaleVideo(
-            Context context,
-            Uri inputUri,
-            SuperResolutionEngine engine,
-            int scaleFactor,
-            boolean useAiModel,
-            ProgressCallback callback
-    ) throws Exception {
+    public VideoUpscaleProcessor(Context context) {
+        this.context = context;
+    }
+
+    public void initModel() throws Exception {
+        ortEnv = OrtEnvironment.getEnvironment();
+        File modelFile = copyAssetToCache("RealESRGAN_x4plus.onnx");
+
+        OrtSession.SessionOptions options = new OrtSession.SessionOptions();
+        // Enable NNAPI to offload heavy math to the phone's GPU/NPU
+        options.addNnapi();
+        ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
+    }
+
+    public void upscaleVideoTo4K(Uri inputUri, File outputFile, ProgressCallback callback) throws Exception {
+        if (ortSession == null) {
+            initModel();
+        }
 
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         retriever.setDataSource(context, inputUri);
 
         String durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-        String widthStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
-        String heightStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
-        String rotationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+        long durationMs = Long.parseLong(durationStr);
 
-        long durationMs = durationStr != null ? Long.parseLong(durationStr) : 1000L;
-        int rawWidth = widthStr != null ? Integer.parseInt(widthStr) : 640;
-        int rawHeight = heightStr != null ? Integer.parseInt(heightStr) : 360;
-        int rotation = rotationStr != null ? Integer.parseInt(rotationStr) : 0;
+        // Extract frame rate or default to 30 fps
+        int fps = 30;
+        String fpsStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
+        if (fpsStr != null) {
+            fps = Math.round(Float.parseFloat(fpsStr));
+        }
 
-        int srcWidth = (rotation == 90 || rotation == 270) ? rawHeight : rawWidth;
-        int srcHeight = (rotation == 90 || rotation == 270) ? rawWidth : rawHeight;
+        int totalFrames = (int) ((durationMs / 1000.0) * fps);
+        long frameIntervalUs = 1_000_000L / fps;
 
-        int outWidth = alignTo16(srcWidth * scaleFactor);
-        int outHeight = alignTo16(srcHeight * scaleFactor);
-        int fps = 24;
-        int totalFrames = Math.max(1, (int) ((durationMs / 1000.0) * fps));
-
-        File tempVideoFile = new File(context.getCacheDir(), "upscaled_temp_" + System.currentTimeMillis() + ".mp4");
-
-        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outWidth, outHeight);
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, outWidth * outHeight * 6);
+        // Configure 4K HEVC (H.265) Encoder with High Bitrate (45 Mbps)
+        MediaFormat format = MediaFormat.createVideoFormat(
+                MediaFormat.MIMETYPE_VIDEO_HEVC, TARGET_4K_WIDTH, TARGET_4K_HEIGHT);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, 45_000_000); // 45 Mbps prevents 4K pixel melting
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        format.setInteger(MediaFormat.KEY_BITRATE_MODE,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
 
-        MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC);
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        Surface inputSurface = encoder.createInputSurface();
         encoder.start();
 
-        MediaMuxer muxer = new MediaMuxer(tempVideoFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        MediaMuxer muxer = new MediaMuxer(outputFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
         int videoTrackIndex = -1;
-        int audioTrackIndex = -1;
         boolean muxerStarted = false;
-
-        MediaExtractor audioExtractor = new MediaExtractor();
-        audioExtractor.setDataSource(context, inputUri, null);
-        int sourceAudioTrack = -1;
-        for (int i = 0; i < audioExtractor.getTrackCount(); i++) {
-            MediaFormat trackFormat = audioExtractor.getTrackFormat(i);
-            String mime = trackFormat.getString(MediaFormat.KEY_MIME);
-            if (mime != null && mime.startsWith("audio/")) {
-                sourceAudioTrack = i;
-                audioExtractor.selectTrack(i);
-                audioTrackIndex = muxer.addTrack(trackFormat);
-                break;
-            }
-        }
-
         MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
-        long frameStepUs = 1_000_000L / fps;
-        long maxVideoPtsUs = durationMs * 1000L;
 
-        for (int frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
-            long ptsUs = frameIdx * frameStepUs;
-            Bitmap frame = retriever.getFrameAtTime(ptsUs, MediaMetadataRetriever.OPTION_CLOSEST);
-            if (frame == null) {
-                continue;
-            }
+        for (int i = 0; i < totalFrames; i++) {
+            long timeUs = i * frameIntervalUs;
+            Bitmap rawFrame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST);
+            if (rawFrame == null) continue;
 
-            Bitmap upscaled = engine.upscaleFrame(frame, scaleFactor, useAiModel);
-            frame.recycle();
+            // 1. Pre-process: Mild smoothing to suppress 360p H.264 compression blocks before AI
+            Bitmap cleanFrame = suppressCompressionBlocks(rawFrame);
+            rawFrame.recycle();
 
-            Bitmap exactSize = (upscaled.getWidth() == outWidth && upscaled.getHeight() == outHeight)
-                    ? upscaled
-                    : Bitmap.createScaledBitmap(upscaled, outWidth, outHeight, true);
-            if (exactSize != upscaled) {
-                upscaled.recycle();
-            }
+            // 2. Super-Resolution: Run Real-ESRGAN x4 in overlapping tiles
+            Bitmap aiUpscaled = upscaleBitmapTiled(cleanFrame);
+            cleanFrame.recycle();
 
-            byte[] yuvData = bitmapToNV12(exactSize, outWidth, outHeight);
+            // 3. Final Polish: High-quality filtered resize to exact 4K (3840x2160)
+            Bitmap final4KFrame = resizeWithHighQualityFilter(aiUpscaled, TARGET_4K_WIDTH, TARGET_4K_HEIGHT);
+            aiUpscaled.recycle();
 
-            int inputBufferIndex = encoder.dequeueInputBuffer(10000);
-            if (inputBufferIndex >= 0) {
-                ByteBuffer inputBuffer = encoder.getInputBuffer(inputBufferIndex);
-                if (inputBuffer != null) {
-                    inputBuffer.clear();
-                    inputBuffer.put(yuvData);
-                    encoder.queueInputBuffer(inputBufferIndex, 0, yuvData.length, ptsUs, 0);
-                }
-            }
+            // 4. Draw crisp 4K frame onto MediaCodec Surface
+            Canvas canvas = inputSurface.lockCanvas(null);
+            canvas.drawBitmap(final4KFrame, 0, 0, null);
+            inputSurface.unlockCanvasAndPost(canvas);
+            final4KFrame.recycle();
 
-            int percent = (int) (((frameIdx + 1) / (float) totalFrames) * 90);
-            Bitmap previewCopy = exactSize.copy(Bitmap.Config.ARGB_8888, false);
-            exactSize.recycle();
+            // Drain encoded 4K packets to MP4 Muxer
+            videoTrackIndex = drainEncoder(encoder, muxer, bufferInfo, videoTrackIndex, muxerStarted, false);
+            if (videoTrackIndex >= 0) muxerStarted = true;
 
             if (callback != null) {
-                callback.onProgress(percent, "Upscaling frame " + (frameIdx + 1) + " / " + totalFrames, previewCopy);
-            }
-
-            while (true) {
-                int outIndex = encoder.dequeueOutputBuffer(bufferInfo, 5000);
-                if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    break;
-                } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    if (!muxerStarted) {
-                        videoTrackIndex = muxer.addTrack(encoder.getOutputFormat());
-                        muxer.start();
-                        muxerStarted = true;
-                    }
-                } else if (outIndex >= 0) {
-                    ByteBuffer encodedData = encoder.getOutputBuffer(outIndex);
-                    if (encodedData != null && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
-                        encodedData.position(bufferInfo.offset);
-                        encodedData.limit(bufferInfo.offset + bufferInfo.size);
-                        muxer.writeSampleData(videoTrackIndex, encodedData, bufferInfo);
-                    }
-                    encoder.releaseOutputBuffer(outIndex, false);
-                }
+                int percent = (int) (((i + 1) / (float) totalFrames) * 100);
+                callback.onProgress(percent, "Upscaling frame " + (i + 1) + " of " + totalFrames);
             }
         }
 
-        int eosInputIndex = encoder.dequeueInputBuffer(10000);
-        if (eosInputIndex >= 0) {
-            encoder.queueInputBuffer(eosInputIndex, 0, 0, totalFrames * frameStepUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-        }
+        // Signal End-Of-Stream and flush remaining frames
+        encoder.signalEndOfInputStream();
+        drainEncoder(encoder, muxer, bufferInfo, videoTrackIndex, muxerStarted, true);
 
-        while (true) {
-            int outIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000);
-            if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                continue;
-            } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                if (!muxerStarted) {
-                    videoTrackIndex = muxer.addTrack(encoder.getOutputFormat());
-                    muxer.start();
-                    muxerStarted = true;
-                }
-            } else if (outIndex >= 0) {
-                ByteBuffer encodedData = encoder.getOutputBuffer(outIndex);
-                if (encodedData != null && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
-                    encodedData.position(bufferInfo.offset);
-                    encodedData.limit(bufferInfo.offset + bufferInfo.size);
-                    muxer.writeSampleData(videoTrackIndex, encodedData, bufferInfo);
-                }
-                encoder.releaseOutputBuffer(outIndex, false);
-                if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    break;
-                }
-            }
-        }
-
-        if (sourceAudioTrack != -1 && muxerStarted) {
-            if (callback != null) {
-                callback.onProgress(95, "Merging original audio track...", null);
-            }
-            audioExtractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
-            ByteBuffer audioBuf = ByteBuffer.allocate(256 * 1024);
-            MediaCodec.BufferInfo audioInfo = new MediaCodec.BufferInfo();
-            while (true) {
-                int sampleSize = audioExtractor.readSampleData(audioBuf, 0);
-                if (sampleSize < 0) break;
-                long sampleTime = audioExtractor.getSampleTime();
-                if (sampleTime > maxVideoPtsUs) break;
-
-                audioInfo.offset = 0;
-                audioInfo.size = sampleSize;
-                audioInfo.presentationTimeUs = sampleTime;
-                audioInfo.flags = audioExtractor.getSampleFlags();
-                muxer.writeSampleData(audioTrackIndex, audioBuf, audioInfo);
-                audioExtractor.advance();
-            }
-        }
-
-        audioExtractor.release();
-        retriever.release();
         encoder.stop();
         encoder.release();
+        retriever.release();
         if (muxerStarted) {
             muxer.stop();
+            muxer.release();
         }
-        muxer.release();
-
-        Uri savedUri = saveToMediaStore(context, tempVideoFile);
-        tempVideoFile.delete();
-        return savedUri;
     }
 
-    private static byte[] bitmapToNV12(Bitmap bitmap, int width, int height) {
-        int[] argb = new int[width * height];
-        bitmap.getPixels(argb, 0, width, 0, 0, width, height);
+    /**
+     * Splits an image into overlapping tiles, runs Real-ESRGAN x4 on each tile,
+     * and stitches them back together without grid lines.
+     */
+    private Bitmap upscaleBitmapTiled(Bitmap input) throws Exception {
+        int inW = input.getWidth();
+        int inH = input.getHeight();
+        int outW = inW * AI_SCALE;
+        int outH = inH * AI_SCALE;
 
-        int frameSize = width * height;
-        byte[] yuv = new byte[frameSize * 3 / 2];
-        int yIndex = 0;
-        int uvIndex = frameSize;
+        Bitmap output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(output);
 
-        for (int j = 0; j < height; j++) {
-for (int i = 0; i < width; i++) {
-int pixel = argb[j * width + i];
-int r = (pixel >> 16) & 0xFF;
-int g = (pixel >> 8) & 0xFF;
-int b = pixel & 0xFF;
-int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-yuv[yIndex++] = (byte) Math.max(0, Math.min(255, y));
-if (j % 2 == 0 && i % 2 == 0) {
-int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-yuv[uvIndex++] = (byte) Math.max(0, Math.min(255, u));
-yuv[uvIndex++] = (byte) Math.max(0, Math.min(255, v));
+        int step = TILE_SIZE - TILE_OVERLAP;
+
+        for (int y = 0; y < inH; y += step) {
+            for (int x = 0; x < inW; x += step) {
+                int tileW = Math.min(TILE_SIZE, inW - x);
+                int tileH = Math.min(TILE_SIZE, inH - y);
+
+                Bitmap tile = Bitmap.createBitmap(input, x, y, tileW, tileH);
+                Bitmap upscaledTile = runInferenceOnTile(tile);
+                tile.recycle();
+
+                canvas.drawBitmap(upscaledTile, x * AI_SCALE, y * AI_SCALE, null);
+                upscaledTile.recycle();
+            }
+        }
+        return output;
+    }
+
+    /**
+     * Converts a Bitmap tile to an NCHW FloatBuffer [1, 3, H, W], runs ONNX inference,
+     * and reconstructs the 4x sharper Bitmap.
+     */
+    private Bitmap runInferenceOnTile(Bitmap tile) throws Exception {
+        int w = tile.getWidth();
+        int h = tile.getHeight();
+        int[] pixels = new int[w * h];
+        tile.getPixels(pixels, 0, w, 0, 0, w, h);
+
+        FloatBuffer inputBuffer = FloatBuffer.allocate(3 * w * h);
+        int area = w * h;
+
+        // Normalize RGB values to [0.0f, 1.0f] in NCHW planar format
+        for (int i = 0; i < area; i++) {
+            int pixel = pixels[i];
+            inputBuffer.put(i, ((pixel >> 16) & 0xFF) / 255.0f);            // R
+            inputBuffer.put(area + i, ((pixel >> 8) & 0xFF) / 255.0f);      // G
+            inputBuffer.put(2 * area + i, (pixel & 0xFF) / 255.0f);         // B
+        }
+        inputBuffer.rewind();
+
+        long[] shape = new long[]{1, 3, h, w};
+        String inputName = ortSession.getInputNames().iterator().next();
+
+        try (OnnxTensor inputTensor = OnnxTensor.createTensor(ortEnv, inputBuffer, shape);
+             OrtSession.Result results = ortSession.run(Collections.singletonMap(inputName, inputTensor))) {
+
+            float[][][][] outputData = (float[][][][]) results.get(0).getValue();
+            int outW = w * AI_SCALE;
+            int outH = h * AI_SCALE;
+            int[] outPixels = new int[outW * outH];
+
+            for (int y = 0; y < outH; y++) {
+                for (int x = 0; x < outW; x++) {
+                    int r = clamp((int) (outputData[0][0][y][x] * 255.0f));
+                    int g = clamp((int) (outputData[0][1][y][x] * 255.0f));
+                    int b = clamp((int) (outputData[0][2][y][x] * 255.0f));
+                    outPixels[y * outW + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+
+            Bitmap outBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+            outBitmap.setPixels(outPixels, 0, outW, 0, 0, outW, outH);
+            return outBitmap;
+        }
+    }
+
+    /**
+     * Lightly softens macro-blocking artifacts from 360p compression so the AI
+     * does not sharpen blocky artifacts into melted textures.
+     */
+    private Bitmap suppressCompressionBlocks(Bitmap src) {
+        int downW = (int) (src.getWidth() * 0.92f);
+        int downH = (int) (src.getHeight() * 0.92f);
+        Bitmap temp = Bitmap.createScaledBitmap(src, downW, downH, true);
+        Bitmap cleaned = Bitmap.createScaledBitmap(temp, src.getWidth(), src.getHeight(), true);
+        temp.recycle();
+        return cleaned;
+    }
+
+    private Bitmap resizeWithHighQualityFilter(Bitmap src, int targetW, int targetH) {
+        Bitmap dest = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(dest);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+        Matrix matrix = new Matrix();
+matrix.setScale((float) targetW / src.getWidth(), (float) targetH / src.getHeight());
+canvas.drawBitmap(src, matrix, paint);
+return dest;
+}
+private int drainEncoder(MediaCodec encoder, MediaMuxer muxer, MediaCodec.BufferInfo bufferInfo,
+int trackIndex, boolean muxerStarted, boolean endOfStream) {
+while (true) {
+int outputBufferId = encoder.dequeueOutputBuffer(bufferInfo, 10_000);
+if (outputBufferId == MediaCodec.INFO_TRY_AGAIN_LATER) {
+if (!endOfStream) break;
+} else if (outputBufferId == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+MediaFormat newFormat = encoder.getOutputFormat();
+trackIndex = muxer.addTrack(newFormat);
+muxer.start();
+muxerStarted = true;
+} else if (outputBufferId >= 0) {
+ByteBuffer encodedData = encoder.getOutputBuffer(outputBufferId);
+if (encodedData != null && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+if (bufferInfo.size > 0 && muxerStarted) {
+encodedData.position(bufferInfo.offset);
+encodedData.limit(bufferInfo.offset + bufferInfo.size);
+muxer.writeSampleData(trackIndex, encodedData, bufferInfo);
 }
 }
-}
-return yuv;
-}
-private static Uri saveToMediaStore(Context context, File videoFile) throws Exception {
-String fileName = "Upscaled_AI_" + System.currentTimeMillis() + ".mp4";
-ContentValues values = new ContentValues();
-values.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
-values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
-if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/AIVideoUpscaler");
-values.put(MediaStore.Video.Media.IS_PENDING, 1);
-}
-Uri collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
-Uri itemUri = context.getContentResolver().insert(collection, values);
-if (itemUri == null) {
-throw new IllegalStateException("Failed to create MediaStore entry");
-}
-try (OutputStream out = context.getContentResolver().openOutputStream(itemUri);
-FileInputStream in = new FileInputStream(videoFile)) {
-byte[] buf = new byte[8192];
-int len;
-while ((len = in.read(buf)) > 0) {
-out.write(buf, 0, len);
+encoder.releaseOutputBuffer(outputBufferId, false);
+if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
 }
 }
-if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-values.clear();
-values.put(MediaStore.Video.Media.IS_PENDING, 0);
-context.getContentResolver().update(itemUri, values, null, null);
+return trackIndex;
 }
-return itemUri;
+private int clamp(int val) {
+return Math.max(0, Math.min(255, val));
 }
-private static int alignTo16(int value) {
-return (value + 15) & ~15;
+private File copyAssetToCache(String assetName) throws Exception {
+File cacheFile = new File(context.getCacheDir(), assetName);
+if (cacheFile.exists()) return cacheFile;
+try (InputStream is = context.getAssets().open(assetName);
+FileOutputStream fos = new FileOutputStream(cacheFile)) {
+byte[] buffer = new byte[8192];
+int read;
+while ((read = is.read(buffer)) != -1) {
+fos.write(buffer, 0, read);
+}
+}
+return cacheFile;
+}
+public void close() throws Exception {
+if (ortSession != null) ortSession.close();
+if (ortEnv != null) ortEnv.close();
 }
 }
