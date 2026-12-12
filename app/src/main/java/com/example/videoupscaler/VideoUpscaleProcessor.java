@@ -37,8 +37,9 @@ public class VideoUpscaleProcessor {
     private OrtEnvironment ortEnv;
     private OrtSession ortSession;
 
+    // Matches (percent, status, latestFrame) in MainActivity.java
     public interface ProgressCallback {
-        void onProgress(int percent, String status);
+        void onProgress(int percent, String status, Bitmap latestFrame);
     }
 
     public VideoUpscaleProcessor(Context context) {
@@ -46,17 +47,17 @@ public class VideoUpscaleProcessor {
     }
 
     /**
-     * Compatibility static method matching MainActivity.java line 121.
+     * Exact static signature called by MainActivity.java
      */
     public static Uri upscaleVideo(
             Context context,
             Uri inputUri,
             Object engine,
             int scaleFactor,
-            boolean enhanceQuality,
+            boolean useAiModel,
             ProgressCallback callback) throws Exception {
 
-        File outDir = new File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "Upscaled4K");
+        File outDir = new File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "AIVideoUpscaler");
         if (!outDir.exists()) {
             outDir.mkdirs();
         }
@@ -137,6 +138,12 @@ public class VideoUpscaleProcessor {
             Canvas canvas = inputSurface.lockCanvas(null);
             canvas.drawBitmap(final4KFrame, 0, 0, null);
             inputSurface.unlockCanvasAndPost(canvas);
+
+            // Create a lightweight preview thumbnail for ivPreview so the UI doesn't lag or OOM
+            Bitmap previewThumb = null;
+            if (callback != null) {
+                previewThumb = Bitmap.createScaledBitmap(final4KFrame, 640, 360, true);
+            }
             final4KFrame.recycle();
 
             videoTrackIndex = drainEncoder(encoder, muxer, bufferInfo, videoTrackIndex, muxerStarted, false);
@@ -144,7 +151,7 @@ public class VideoUpscaleProcessor {
 
             if (callback != null) {
                 int percent = (int) (((i + 1) / (float) totalFrames) * 100);
-                callback.onProgress(percent, "Upscaling frame " + (i + 1) + " of " + totalFrames);
+                callback.onProgress(percent, "Upscaling frame " + (i + 1) + " of " + totalFrames, previewThumb);
             }
         }
 
@@ -244,14 +251,13 @@ public class VideoUpscaleProcessor {
         Canvas canvas = new Canvas(dest);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         Matrix matrix = new Matrix();
-        matrix.setScale((float) targetW / src.getWidth(), (float) targetH / src.getHeight());
-        canvas.drawBitmap(src, matrix, paint);
-        return dest;
-    }
-
-    private int drainEncoder(MediaCodec encoder, MediaMuxer muxer, MediaCodec.BufferInfo bufferInfo,
-                             int trackIndex, boolean muxerStarted, boolean endOfStream) {
-        while (true) {
+matrix.setScale((float) targetW / src.getWidth(), (float) targetH / src.getHeight());
+canvas.drawBitmap(src, matrix, paint);
+return dest;
+}
+private int drainEncoder(MediaCodec encoder, MediaMuxer muxer, MediaCodec.BufferInfo bufferInfo,
+int trackIndex, boolean muxerStarted, boolean endOfStream) {
+while (true) {
 int outputBufferId = encoder.dequeueOutputBuffer(bufferInfo, 10_000);
 if (outputBufferId == MediaCodec.INFO_TRY_AGAIN_LATER) {
 if (!endOfStream) break;
