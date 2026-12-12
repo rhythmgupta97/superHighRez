@@ -1,0 +1,9 @@
+Place any TensorFlow Lite Super-Resolution model (such as ESRGAN / Real-ESRGAN .tflite)
+into this directory (app/src/main/assets/) and rename it to:
+
+    esrgan.tflite
+
+When esrgan.tflite is present, SuperResolutionEngine.java automatically loads it via
+TensorFlow Lite to perform neural network 2x upscaling. If no .tflite file is present,
+the app seamlessly falls back to Bicubic upscaling + Unsharp Mask detail sharpening so
+the project compiles and works immediately out of the box.
