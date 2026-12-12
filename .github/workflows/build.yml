@@ -29,7 +29,7 @@ jobs:
       - name: Download Real-ESRGAN ONNX Model
         run: |
           mkdir -p app/src/main/assets
-          curl -fL -o app/src/main/assets/RealESRGAN_x4plus.onnx "https://huggingface.co"
+          curl -fL -o app/src/main/assets/RealESRGAN_x4plus.onnx "https://huggingface.co/openpixels-app/browser-models/resolve/main/realesrgan_x4plus_w16.onnx"
           ls -lh app/src/main/assets/RealESRGAN_x4plus.onnx
           if [ $(stat -c%s "app/src/main/assets/RealESRGAN_x4plus.onnx") -lt 10000000 ]; then
             echo "Error: Downloaded file is not a valid ONNX model!"
