@@ -7,11 +7,11 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
-import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
 import android.net.Uri;
+import android.os.Environment;
 import android.view.Surface;
 
 import java.io.File;
@@ -29,9 +29,9 @@ public class VideoUpscaleProcessor {
 
     private static final int TARGET_4K_WIDTH = 3840;
     private static final int TARGET_4K_HEIGHT = 2160;
-    private static final int TILE_SIZE = 256;     // Safe size for mobile GPU memory
-    private static final int TILE_OVERLAP = 16;   // Prevents visible grid seams
-    private static final int AI_SCALE = 4;        // Real-ESRGAN x4 scale factor
+    private static final int TILE_SIZE = 256;
+    private static final int TILE_OVERLAP = 16;
+    private static final int AI_SCALE = 4;
 
     private final Context context;
     private OrtEnvironment ortEnv;
@@ -45,12 +45,37 @@ public class VideoUpscaleProcessor {
         this.context = context;
     }
 
+    /**
+     * Compatibility static method matching MainActivity.java line 121.
+     */
+    public static Uri upscaleVideo(
+            Context context,
+            Uri inputUri,
+            Object engine,
+            int scaleFactor,
+            boolean enhanceQuality,
+            ProgressCallback callback) throws Exception {
+
+        File outDir = new File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "Upscaled4K");
+        if (!outDir.exists()) {
+            outDir.mkdirs();
+        }
+        File outputFile = new File(outDir, "upscaled_4k_" + System.currentTimeMillis() + ".mp4");
+
+        VideoUpscaleProcessor processor = new VideoUpscaleProcessor(context);
+        try {
+            processor.upscaleVideoTo4K(inputUri, outputFile, callback);
+        } finally {
+            processor.close();
+        }
+        return Uri.fromFile(outputFile);
+    }
+
     public void initModel() throws Exception {
         ortEnv = OrtEnvironment.getEnvironment();
         File modelFile = copyAssetToCache("RealESRGAN_x4plus.onnx");
 
         OrtSession.SessionOptions options = new OrtSession.SessionOptions();
-        // Enable NNAPI to offload heavy math to the phone's GPU/NPU
         options.addNnapi();
         ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
     }
@@ -66,22 +91,20 @@ public class VideoUpscaleProcessor {
         String durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
         long durationMs = Long.parseLong(durationStr);
 
-        // Extract frame rate or default to 30 fps
         int fps = 30;
         String fpsStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
         if (fpsStr != null) {
             fps = Math.round(Float.parseFloat(fpsStr));
         }
 
-        int totalFrames = (int) ((durationMs / 1000.0) * fps);
+        int totalFrames = Math.max(1, (int) ((durationMs / 1000.0) * fps));
         long frameIntervalUs = 1_000_000L / fps;
 
-        // Configure 4K HEVC (H.265) Encoder with High Bitrate (45 Mbps)
         MediaFormat format = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_HEVC, TARGET_4K_WIDTH, TARGET_4K_HEIGHT);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, 45_000_000); // 45 Mbps prevents 4K pixel melting
+        format.setInteger(MediaFormat.KEY_BIT_RATE, 45_000_000);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         format.setInteger(MediaFormat.KEY_BITRATE_MODE,
@@ -102,25 +125,20 @@ public class VideoUpscaleProcessor {
             Bitmap rawFrame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST);
             if (rawFrame == null) continue;
 
-            // 1. Pre-process: Mild smoothing to suppress 360p H.264 compression blocks before AI
             Bitmap cleanFrame = suppressCompressionBlocks(rawFrame);
             rawFrame.recycle();
 
-            // 2. Super-Resolution: Run Real-ESRGAN x4 in overlapping tiles
             Bitmap aiUpscaled = upscaleBitmapTiled(cleanFrame);
             cleanFrame.recycle();
 
-            // 3. Final Polish: High-quality filtered resize to exact 4K (3840x2160)
             Bitmap final4KFrame = resizeWithHighQualityFilter(aiUpscaled, TARGET_4K_WIDTH, TARGET_4K_HEIGHT);
             aiUpscaled.recycle();
 
-            // 4. Draw crisp 4K frame onto MediaCodec Surface
             Canvas canvas = inputSurface.lockCanvas(null);
             canvas.drawBitmap(final4KFrame, 0, 0, null);
             inputSurface.unlockCanvasAndPost(canvas);
             final4KFrame.recycle();
 
-            // Drain encoded 4K packets to MP4 Muxer
             videoTrackIndex = drainEncoder(encoder, muxer, bufferInfo, videoTrackIndex, muxerStarted, false);
             if (videoTrackIndex >= 0) muxerStarted = true;
 
@@ -130,7 +148,6 @@ public class VideoUpscaleProcessor {
             }
         }
 
-        // Signal End-Of-Stream and flush remaining frames
         encoder.signalEndOfInputStream();
         drainEncoder(encoder, muxer, bufferInfo, videoTrackIndex, muxerStarted, true);
 
@@ -143,10 +160,6 @@ public class VideoUpscaleProcessor {
         }
     }
 
-    /**
-     * Splits an image into overlapping tiles, runs Real-ESRGAN x4 on each tile,
-     * and stitches them back together without grid lines.
-     */
     private Bitmap upscaleBitmapTiled(Bitmap input) throws Exception {
         int inW = input.getWidth();
         int inH = input.getHeight();
@@ -174,10 +187,6 @@ public class VideoUpscaleProcessor {
         return output;
     }
 
-    /**
-     * Converts a Bitmap tile to an NCHW FloatBuffer [1, 3, H, W], runs ONNX inference,
-     * and reconstructs the 4x sharper Bitmap.
-     */
     private Bitmap runInferenceOnTile(Bitmap tile) throws Exception {
         int w = tile.getWidth();
         int h = tile.getHeight();
@@ -187,12 +196,11 @@ public class VideoUpscaleProcessor {
         FloatBuffer inputBuffer = FloatBuffer.allocate(3 * w * h);
         int area = w * h;
 
-        // Normalize RGB values to [0.0f, 1.0f] in NCHW planar format
         for (int i = 0; i < area; i++) {
             int pixel = pixels[i];
-            inputBuffer.put(i, ((pixel >> 16) & 0xFF) / 255.0f);            // R
-            inputBuffer.put(area + i, ((pixel >> 8) & 0xFF) / 255.0f);      // G
-            inputBuffer.put(2 * area + i, (pixel & 0xFF) / 255.0f);         // B
+            inputBuffer.put(i, ((pixel >> 16) & 0xFF) / 255.0f);
+            inputBuffer.put(area + i, ((pixel >> 8) & 0xFF) / 255.0f);
+            inputBuffer.put(2 * area + i, (pixel & 0xFF) / 255.0f);
         }
         inputBuffer.rewind();
 
@@ -222,13 +230,9 @@ public class VideoUpscaleProcessor {
         }
     }
 
-    /**
-     * Lightly softens macro-blocking artifacts from 360p compression so the AI
-     * does not sharpen blocky artifacts into melted textures.
-     */
     private Bitmap suppressCompressionBlocks(Bitmap src) {
-        int downW = (int) (src.getWidth() * 0.92f);
-        int downH = (int) (src.getHeight() * 0.92f);
+        int downW = Math.max(1, (int) (src.getWidth() * 0.92f));
+        int downH = Math.max(1, (int) (src.getHeight() * 0.92f));
         Bitmap temp = Bitmap.createScaledBitmap(src, downW, downH, true);
         Bitmap cleaned = Bitmap.createScaledBitmap(temp, src.getWidth(), src.getHeight(), true);
         temp.recycle();
@@ -240,13 +244,14 @@ public class VideoUpscaleProcessor {
         Canvas canvas = new Canvas(dest);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         Matrix matrix = new Matrix();
-matrix.setScale((float) targetW / src.getWidth(), (float) targetH / src.getHeight());
-canvas.drawBitmap(src, matrix, paint);
-return dest;
-}
-private int drainEncoder(MediaCodec encoder, MediaMuxer muxer, MediaCodec.BufferInfo bufferInfo,
-int trackIndex, boolean muxerStarted, boolean endOfStream) {
-while (true) {
+        matrix.setScale((float) targetW / src.getWidth(), (float) targetH / src.getHeight());
+        canvas.drawBitmap(src, matrix, paint);
+        return dest;
+    }
+
+    private int drainEncoder(MediaCodec encoder, MediaMuxer muxer, MediaCodec.BufferInfo bufferInfo,
+                             int trackIndex, boolean muxerStarted, boolean endOfStream) {
+        while (true) {
 int outputBufferId = encoder.dequeueOutputBuffer(bufferInfo, 10_000);
 if (outputBufferId == MediaCodec.INFO_TRY_AGAIN_LATER) {
 if (!endOfStream) break;
@@ -275,7 +280,7 @@ return Math.max(0, Math.min(255, val));
 }
 private File copyAssetToCache(String assetName) throws Exception {
 File cacheFile = new File(context.getCacheDir(), assetName);
-if (cacheFile.exists()) return cacheFile;
+if (cacheFile.exists() && cacheFile.length() > 0) return cacheFile;
 try (InputStream is = context.getAssets().open(assetName);
 FileOutputStream fos = new FileOutputStream(cacheFile)) {
 byte[] buffer = new byte[8192];
