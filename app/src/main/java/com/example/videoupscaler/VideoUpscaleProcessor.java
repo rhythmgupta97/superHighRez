@@ -18,12 +18,17 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.nio.ShortBuffer;
 import java.util.Collections;
 
+import ai.onnxruntime.NodeInfo;
+import ai.onnxruntime.OnnxJavaType;
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
+import ai.onnxruntime.TensorInfo;
 
 public class VideoUpscaleProcessor {
 
@@ -36,8 +41,8 @@ public class VideoUpscaleProcessor {
     private final Context context;
     private OrtEnvironment ortEnv;
     private OrtSession ortSession;
+    private boolean isFloat16Input = false;
 
-    // Matches (percent, status, latestFrame) in MainActivity.java
     public interface ProgressCallback {
         void onProgress(int percent, String status, Bitmap latestFrame);
     }
@@ -46,9 +51,6 @@ public class VideoUpscaleProcessor {
         this.context = context;
     }
 
-    /**
-     * Exact static signature called by MainActivity.java
-     */
     public static Uri upscaleVideo(
             Context context,
             Uri inputUri,
@@ -56,6 +58,10 @@ public class VideoUpscaleProcessor {
             int scaleFactor,
             boolean useAiModel,
             ProgressCallback callback) throws Exception {
+
+        if (callback != null) {
+            callback.onProgress(1, "Preparing output folder...", null);
+        }
 
         File outDir = new File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "AIVideoUpscaler");
         if (!outDir.exists()) {
@@ -72,18 +78,44 @@ public class VideoUpscaleProcessor {
         return Uri.fromFile(outputFile);
     }
 
-    public void initModel() throws Exception {
+    public void initModel(ProgressCallback callback) throws Exception {
+        if (callback != null) {
+            callback.onProgress(2, "Copying 34MB AI model to cache...", null);
+        }
         ortEnv = OrtEnvironment.getEnvironment();
         File modelFile = copyAssetToCache("RealESRGAN_x4plus.onnx");
 
+        if (callback != null) {
+            callback.onProgress(5, "Compiling neural network on GPU/CPU...", null);
+        }
         OrtSession.SessionOptions options = new OrtSession.SessionOptions();
-        options.addNnapi();
-        ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
+        try {
+            // Try NNAPI first; fall back cleanly to CPU if device NNAPI rejects the graph
+            options.addNnapi();
+            ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
+        } catch (Exception nnapiEx) {
+            options.close();
+            OrtSession.SessionOptions cpuOptions = new OrtSession.SessionOptions();
+            cpuOptions.setIntraOpNumThreads(4);
+            ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), cpuOptions);
+        }
+
+        // Detect whether the model expects FLOAT16 or FLOAT32 input
+        String inputName = ortSession.getInputNames().iterator().next();
+        NodeInfo inputInfo = ortSession.getInputInfo().get(inputName);
+        if (inputInfo != null && inputInfo.getInfo() instanceof TensorInfo) {
+            TensorInfo tInfo = (TensorInfo) inputInfo.getInfo();
+            isFloat16Input = (tInfo.type == OnnxJavaType.FLOAT16);
+        }
     }
 
     public void upscaleVideoTo4K(Uri inputUri, File outputFile, ProgressCallback callback) throws Exception {
         if (ortSession == null) {
-            initModel();
+            initModel(callback);
+        }
+
+        if (callback != null) {
+            callback.onProgress(8, "Reading video metadata...", null);
         }
 
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
@@ -122,6 +154,11 @@ public class VideoUpscaleProcessor {
         MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
 
         for (int i = 0; i < totalFrames; i++) {
+            if (callback != null) {
+                int percent = 10 + (int) ((i / (float) totalFrames) * 88);
+                callback.onProgress(percent, "AI Upscaling frame " + (i + 1) + " of " + totalFrames + "...", null);
+            }
+
             long timeUs = i * frameIntervalUs;
             Bitmap rawFrame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST);
             if (rawFrame == null) continue;
@@ -139,7 +176,6 @@ public class VideoUpscaleProcessor {
             canvas.drawBitmap(final4KFrame, 0, 0, null);
             inputSurface.unlockCanvasAndPost(canvas);
 
-            // Create a lightweight preview thumbnail for ivPreview so the UI doesn't lag or OOM
             Bitmap previewThumb = null;
             if (callback != null) {
                 previewThumb = Bitmap.createScaledBitmap(final4KFrame, 640, 360, true);
@@ -150,9 +186,13 @@ public class VideoUpscaleProcessor {
             if (videoTrackIndex >= 0) muxerStarted = true;
 
             if (callback != null) {
-                int percent = (int) (((i + 1) / (float) totalFrames) * 100);
-                callback.onProgress(percent, "Upscaling frame " + (i + 1) + " of " + totalFrames, previewThumb);
+                int percent = 10 + (int) (((i + 1) / (float) totalFrames) * 88);
+                callback.onProgress(percent, "Completed frame " + (i + 1) + " of " + totalFrames, previewThumb);
             }
+        }
+
+        if (callback != null) {
+            callback.onProgress(99, "Finalizing 4K MP4 file...", null);
         }
 
         encoder.signalEndOfInputStream();
@@ -197,96 +237,28 @@ public class VideoUpscaleProcessor {
     private Bitmap runInferenceOnTile(Bitmap tile) throws Exception {
         int w = tile.getWidth();
         int h = tile.getHeight();
-        int[] pixels = new int[w * h];
-        tile.getPixels(pixels, 0, w, 0, 0, w, h);
-
-        FloatBuffer inputBuffer = FloatBuffer.allocate(3 * w * h);
         int area = w * h;
-
-        for (int i = 0; i < area; i++) {
-            int pixel = pixels[i];
-            inputBuffer.put(i, ((pixel >> 16) & 0xFF) / 255.0f);
-            inputBuffer.put(area + i, ((pixel >> 8) & 0xFF) / 255.0f);
-            inputBuffer.put(2 * area + i, (pixel & 0xFF) / 255.0f);
-        }
-        inputBuffer.rewind();
+        int[] pixels = new int[area];
+        tile.getPixels(pixels, 0, w, 0, 0, w, h);
 
         long[] shape = new long[]{1, 3, h, w};
         String inputName = ortSession.getInputNames().iterator().next();
 
-        try (OnnxTensor inputTensor = OnnxTensor.createTensor(ortEnv, inputBuffer, shape);
-             OrtSession.Result results = ortSession.run(Collections.singletonMap(inputName, inputTensor))) {
-
-            float[][][][] outputData = (float[][][][]) results.get(0).getValue();
-            int outW = w * AI_SCALE;
-            int outH = h * AI_SCALE;
-            int[] outPixels = new int[outW * outH];
-
-            for (int y = 0; y < outH; y++) {
-                for (int x = 0; x < outW; x++) {
-                    int r = clamp((int) (outputData[0][0][y][x] * 255.0f));
-                    int g = clamp((int) (outputData[0][1][y][x] * 255.0f));
-                    int b = clamp((int) (outputData[0][2][y][x] * 255.0f));
-                    outPixels[y * outW + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                }
+        OnnxTensor inputTensor;
+        if (isFloat16Input) {
+            ShortBuffer fp16Buffer = ByteBuffer.allocateDirect(3 * area * 2)
+                    .order(ByteOrder.nativeOrder()).asShortBuffer();
+            for (int i = 0; i < area; i++) {
+                int pixel = pixels[i];
+                fp16Buffer.put(i, floatToFloat16(((pixel >> 16) & 0xFF) / 255.0f));
+                fp16Buffer.put(area + i, floatToFloat16(((pixel >> 8) & 0xFF) / 255.0f));
+                fp16Buffer.put(2 * area + i, floatToFloat16((pixel & 0xFF) / 255.0f));
             }
-
-            Bitmap outBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
-            outBitmap.setPixels(outPixels, 0, outW, 0, 0, outW, outH);
-            return outBitmap;
-        }
-    }
-
-    private Bitmap suppressCompressionBlocks(Bitmap src) {
-        int downW = Math.max(1, (int) (src.getWidth() * 0.92f));
-        int downH = Math.max(1, (int) (src.getHeight() * 0.92f));
-        Bitmap temp = Bitmap.createScaledBitmap(src, downW, downH, true);
-        Bitmap cleaned = Bitmap.createScaledBitmap(temp, src.getWidth(), src.getHeight(), true);
-        temp.recycle();
-        return cleaned;
-    }
-
-    private Bitmap resizeWithHighQualityFilter(Bitmap src, int targetW, int targetH) {
-        Bitmap dest = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(dest);
-        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
-        Matrix matrix = new Matrix();
-matrix.setScale((float) targetW / src.getWidth(), (float) targetH / src.getHeight());
-canvas.drawBitmap(src, matrix, paint);
-return dest;
-}
-private int drainEncoder(MediaCodec encoder, MediaMuxer muxer, MediaCodec.BufferInfo bufferInfo,
-int trackIndex, boolean muxerStarted, boolean endOfStream) {
-while (true) {
-int outputBufferId = encoder.dequeueOutputBuffer(bufferInfo, 10_000);
-if (outputBufferId == MediaCodec.INFO_TRY_AGAIN_LATER) {
-if (!endOfStream) break;
-} else if (outputBufferId == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-MediaFormat newFormat = encoder.getOutputFormat();
-trackIndex = muxer.addTrack(newFormat);
-muxer.start();
-muxerStarted = true;
-} else if (outputBufferId >= 0) {
-ByteBuffer encodedData = encoder.getOutputBuffer(outputBufferId);
-if (encodedData != null && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-if (bufferInfo.size > 0 && muxerStarted) {
-encodedData.position(bufferInfo.offset);
-encodedData.limit(bufferInfo.offset + bufferInfo.size);
-muxer.writeSampleData(trackIndex, encodedData, bufferInfo);
-}
-}
-encoder.releaseOutputBuffer(outputBufferId, false);
-if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
-}
-}
-return trackIndex;
-}
-private int clamp(int val) {
-return Math.max(0, Math.min(255, val));
+            fp16Buffer.rewind();
 }
 private File copyAssetToCache(String assetName) throws Exception {
 File cacheFile = new File(context.getCacheDir(), assetName);
-if (cacheFile.exists() && cacheFile.length() > 0) return cacheFile;
+if (cacheFile.exists() && cacheFile.length() > 10_000_000L) return cacheFile;
 try (InputStream is = context.getAssets().open(assetName);
 FileOutputStream fos = new FileOutputStream(cacheFile)) {
 byte[] buffer = new byte[8192];
