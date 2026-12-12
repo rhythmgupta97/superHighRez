@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.ShortBuffer;
+import java.util.Arrays;
 import java.util.Collections;
 
 import ai.onnxruntime.NodeInfo;
@@ -59,6 +60,9 @@ public class VideoUpscaleProcessor {
             boolean useAiModel,
             ProgressCallback callback) throws Exception {
 
+        AppLogger.clear();
+        AppLogger.log("Starting upscaleVideo. inputUri=" + inputUri + ", useAiModel=" + useAiModel);
+
         if (callback != null) {
             callback.onProgress(1, "Preparing output folder...", null);
         }
@@ -68,10 +72,14 @@ public class VideoUpscaleProcessor {
             outDir.mkdirs();
         }
         File outputFile = new File(outDir, "upscaled_4k_" + System.currentTimeMillis() + ".mp4");
+        AppLogger.log("Output file target: " + outputFile.getAbsolutePath());
 
         VideoUpscaleProcessor processor = new VideoUpscaleProcessor(context);
         try {
             processor.upscaleVideoTo4K(inputUri, outputFile, callback);
+        } catch (Throwable t) {
+            AppLogger.error("Fatal error during upscaleVideo", t);
+            throw new Exception(t.getClass().getSimpleName() + ": " + t.getMessage(), t);
         } finally {
             processor.close();
         }
@@ -82,21 +90,27 @@ public class VideoUpscaleProcessor {
         if (callback != null) {
             callback.onProgress(2, "Copying 34MB AI model to cache...", null);
         }
+        AppLogger.log("Initializing ONNX Runtime environment...");
         ortEnv = OrtEnvironment.getEnvironment();
         File modelFile = copyAssetToCache("RealESRGAN_x4plus.onnx");
+        AppLogger.log("Model file ready: " + modelFile.getAbsolutePath() + " (" + modelFile.length() + " bytes)");
 
         if (callback != null) {
             callback.onProgress(5, "Compiling neural network on GPU/CPU...", null);
         }
         OrtSession.SessionOptions options = new OrtSession.SessionOptions();
         try {
+            AppLogger.log("Attempting to create OrtSession with NNAPI...");
             options.addNnapi();
             ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
-        } catch (Exception nnapiEx) {
+            AppLogger.log("OrtSession created successfully WITH NNAPI.");
+        } catch (Throwable nnapiEx) {
+            AppLogger.error("NNAPI failed, falling back to CPU threads", nnapiEx);
             options.close();
             OrtSession.SessionOptions cpuOptions = new OrtSession.SessionOptions();
             cpuOptions.setIntraOpNumThreads(4);
             ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), cpuOptions);
+            AppLogger.log("OrtSession created successfully WITH CPU (4 threads).");
         }
 
         String inputName = ortSession.getInputNames().iterator().next();
@@ -104,6 +118,7 @@ public class VideoUpscaleProcessor {
         if (inputInfo != null && inputInfo.getInfo() instanceof TensorInfo) {
             TensorInfo tInfo = (TensorInfo) inputInfo.getInfo();
             isFloat16Input = (tInfo.type == OnnxJavaType.FLOAT16);
+            AppLogger.log("Model input '" + inputName + "' type=" + tInfo.type + ", shape=" + Arrays.toString(tInfo.getShape()));
         }
     }
 
@@ -120,6 +135,8 @@ public class VideoUpscaleProcessor {
         retriever.setDataSource(context, inputUri);
 
         String durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+        String widthStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+        String heightStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
         long durationMs = Long.parseLong(durationStr);
 
         int fps = 30;
@@ -130,7 +147,9 @@ public class VideoUpscaleProcessor {
 
         int totalFrames = Math.max(1, (int) ((durationMs / 1000.0) * fps));
         long frameIntervalUs = 1_000_000L / fps;
+        AppLogger.log("Video metadata: " + widthStr + "x" + heightStr + ", durationMs=" + durationMs + ", fps=" + fps + ", totalFrames=" + totalFrames);
 
+        AppLogger.log("Configuring HEVC 4K MediaCodec encoder...");
         MediaFormat format = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_HEVC, TARGET_4K_WIDTH, TARGET_4K_HEIGHT);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
@@ -145,6 +164,7 @@ public class VideoUpscaleProcessor {
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         Surface inputSurface = encoder.createInputSurface();
         encoder.start();
+        AppLogger.log("MediaCodec encoder started.");
 
         MediaMuxer muxer = new MediaMuxer(outputFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
         int videoTrackIndex = -1;
@@ -152,23 +172,28 @@ public class VideoUpscaleProcessor {
         MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
 
         for (int i = 0; i < totalFrames; i++) {
+            long frameStartMs = System.currentTimeMillis();
             if (callback != null) {
                 int percent = 10 + (int) ((i / (float) totalFrames) * 88);
                 callback.onProgress(percent, "AI Upscaling frame " + (i + 1) + " of " + totalFrames + "...", null);
             }
 
             long timeUs = i * frameIntervalUs;
+            AppLogger.log("Frame " + (i + 1) + "/" + totalFrames + ": extracting at " + timeUs + "us...");
             Bitmap rawFrame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST);
             if (rawFrame == null) {
+                AppLogger.log("Frame " + (i + 1) + ": retriever returned null, skipping.");
                 continue;
             }
+            AppLogger.log("Frame " + (i + 1) + ": extracted " + rawFrame.getWidth() + "x" + rawFrame.getHeight());
 
             Bitmap cleanFrame = suppressCompressionBlocks(rawFrame);
             rawFrame.recycle();
 
-            Bitmap aiUpscaled = upscaleBitmapTiled(cleanFrame);
+            Bitmap aiUpscaled = upscaleBitmapTiled(cleanFrame, i + 1, totalFrames, callback);
             cleanFrame.recycle();
 
+            AppLogger.log("Frame " + (i + 1) + ": scaling to 4K (" + TARGET_4K_WIDTH + "x" + TARGET_4K_HEIGHT + ")...");
             Bitmap final4KFrame = resizeWithHighQualityFilter(aiUpscaled, TARGET_4K_WIDTH, TARGET_4K_HEIGHT);
             aiUpscaled.recycle();
 
@@ -187,16 +212,19 @@ public class VideoUpscaleProcessor {
                 muxerStarted = true;
             }
 
+            long elapsedMs = System.currentTimeMillis() - frameStartMs;
+            AppLogger.log("Frame " + (i + 1) + " completed in " + elapsedMs + " ms.");
+
             if (callback != null) {
                 int percent = 10 + (int) (((i + 1) / (float) totalFrames) * 88);
-                callback.onProgress(percent, "Completed frame " + (i + 1) + " of " + totalFrames, previewThumb);
+                callback.onProgress(percent, "Completed frame " + (i + 1) + " of " + totalFrames + " (" + (elapsedMs / 1000.0) + "s)", previewThumb);
             }
         }
 
         if (callback != null) {
             callback.onProgress(99, "Finalizing 4K MP4 file...", null);
         }
-
+        AppLogger.log("Signaling EndOfInputStream to encoder...");
         encoder.signalEndOfInputStream();
         drainEncoder(encoder, muxer, bufferInfo, videoTrackIndex, muxerStarted, true);
 
@@ -207,9 +235,10 @@ public class VideoUpscaleProcessor {
             muxer.stop();
             muxer.release();
         }
+        AppLogger.log("Upscaling finished successfully!");
     }
 
-    private Bitmap upscaleBitmapTiled(Bitmap input) throws Exception {
+    private Bitmap upscaleBitmapTiled(Bitmap input, int frameNum, int totalFrames, ProgressCallback callback) throws Exception {
         int inW = input.getWidth();
         int inH = input.getHeight();
         int outW = inW * AI_SCALE;
@@ -219,18 +248,30 @@ public class VideoUpscaleProcessor {
         Canvas canvas = new Canvas(output);
 
         int step = TILE_SIZE - TILE_OVERLAP;
+        int cols = (int) Math.ceil((double) inW / step);
+        int rows = (int) Math.ceil((double) inH / step);
+        int totalTiles = cols * rows;
+        int currentTile = 0;
 
         for (int y = 0; y < inH; y += step) {
             for (int x = 0; x < inW; x += step) {
+                currentTile++;
                 int tileW = Math.min(TILE_SIZE, inW - x);
                 int tileH = Math.min(TILE_SIZE, inH - y);
 
+                if (callback != null) {
+                    int percent = 10 + (int) (((frameNum - 1) / (float) totalFrames) * 88);
+                    callback.onProgress(percent, "Frame " + frameNum + "/" + totalFrames + " - AI Tile " + currentTile + "/" + totalTiles + "...", null);
+                }
+
+                long tileStart = System.currentTimeMillis();
                 Bitmap tile = Bitmap.createBitmap(input, x, y, tileW, tileH);
                 Bitmap upscaledTile = runInferenceOnTile(tile);
                 tile.recycle();
 
                 canvas.drawBitmap(upscaledTile, x * AI_SCALE, y * AI_SCALE, null);
                 upscaledTile.recycle();
+                AppLogger.log("  Frame " + frameNum + " Tile " + currentTile + "/" + totalTiles + " (" + tileW + "x" + tileH + ") took " + (System.currentTimeMillis() - tileStart) + " ms");
             }
         }
         return output;
