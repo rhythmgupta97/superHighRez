@@ -47,7 +47,6 @@ public class VideoUpscaleProcessor {
         int rawHeight = heightStr != null ? Integer.parseInt(heightStr) : 360;
         int rotation = rotationStr != null ? Integer.parseInt(rotationStr) : 0;
 
-        // getFrameAtTime returns frames already rotated to display orientation
         int srcWidth = (rotation == 90 || rotation == 270) ? rawHeight : rawWidth;
         int srcHeight = (rotation == 90 || rotation == 270) ? rawWidth : rawHeight;
 
@@ -128,7 +127,6 @@ public class VideoUpscaleProcessor {
                 callback.onProgress(percent, "Upscaling frame " + (frameIdx + 1) + " / " + totalFrames, previewCopy);
             }
 
-            // Drain encoder and start muxer once output format is ready
             while (true) {
                 int outIndex = encoder.dequeueOutputBuffer(bufferInfo, 5000);
                 if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
@@ -151,7 +149,6 @@ public class VideoUpscaleProcessor {
             }
         }
 
-        // Signal End-Of-Stream with explicit final timestamp
         int eosInputIndex = encoder.dequeueInputBuffer(10000);
         if (eosInputIndex >= 0) {
             encoder.queueInputBuffer(eosInputIndex, 0, 0, totalFrames * frameStepUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
@@ -181,7 +178,6 @@ public class VideoUpscaleProcessor {
             }
         }
 
-        // Write audio samples bounded strictly to the video's duration
         if (sourceAudioTrack != -1 && muxerStarted) {
             if (callback != null) {
                 callback.onProgress(95, "Merging original audio track...", null);
@@ -220,3 +216,61 @@ public class VideoUpscaleProcessor {
 
     private static byte[] bitmapToNV12(Bitmap bitmap, int width, int height) {
         int[] argb = new int[width * height];
+        bitmap.getPixels(argb, 0, width, 0, 0, width, height);
+
+        int frameSize = width * height;
+        byte[] yuv = new byte[frameSize * 3 / 2];
+        int yIndex = 0;
+        int uvIndex = frameSize;
+
+        for (int j = 0; j < height; j++) {
+for (int i = 0; i < width; i++) {
+int pixel = argb[j * width + i];
+int r = (pixel >> 16) & 0xFF;
+int g = (pixel >> 8) & 0xFF;
+int b = pixel & 0xFF;
+int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+yuv[yIndex++] = (byte) Math.max(0, Math.min(255, y));
+if (j % 2 == 0 && i % 2 == 0) {
+int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+yuv[uvIndex++] = (byte) Math.max(0, Math.min(255, u));
+yuv[uvIndex++] = (byte) Math.max(0, Math.min(255, v));
+}
+}
+}
+return yuv;
+}
+private static Uri saveToMediaStore(Context context, File videoFile) throws Exception {
+String fileName = "Upscaled_AI_" + System.currentTimeMillis() + ".mp4";
+ContentValues values = new ContentValues();
+values.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
+values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/AIVideoUpscaler");
+values.put(MediaStore.Video.Media.IS_PENDING, 1);
+}
+Uri collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+Uri itemUri = context.getContentResolver().insert(collection, values);
+if (itemUri == null) {
+throw new IllegalStateException("Failed to create MediaStore entry");
+}
+try (OutputStream out = context.getContentResolver().openOutputStream(itemUri);
+FileInputStream in = new FileInputStream(videoFile)) {
+byte[] buf = new byte[8192];
+int len;
+while ((len = in.read(buf)) > 0) {
+out.write(buf, 0, len);
+}
+}
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+values.clear();
+values.put(MediaStore.Video.Media.IS_PENDING, 0);
+context.getContentResolver().update(itemUri, values, null, null);
+}
+return itemUri;
+}
+private static int alignTo16(int value) {
+return (value + 15) & ~15;
+}
+}
