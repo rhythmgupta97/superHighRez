@@ -40,7 +40,6 @@ public class VideoUpscaleProcessor {
     private static final int MAX_4K_LONG_EDGE = 3840;
     private static final int AI_SCALE = 4;
 
-    // Safe single-pass tile bounds (fits 640x360 in 1 pass without exceeding MediaTek/ONNX native memory)
     private static final int SINGLE_TILE_W = 640;
     private static final int SINGLE_TILE_H = 384;
 
@@ -79,6 +78,7 @@ public class VideoUpscaleProcessor {
             outDir.mkdirs();
         }
         File outputFile = new File(outDir, "upscaled_4k_" + System.currentTimeMillis() + ".mp4");
+        AppLogger.log("Output file path: " + outputFile.getAbsolutePath());
 
         VideoUpscaleProcessor processor = new VideoUpscaleProcessor(context);
         try {
@@ -96,29 +96,22 @@ public class VideoUpscaleProcessor {
         if (callback != null) {
             callback.onProgress(2, "Loading AI model...", null);
         }
+        AppLogger.log("Calling OrtEnvironment.getEnvironment()...");
         ortEnv = OrtEnvironment.getEnvironment();
         File modelFile = copyAssetToCache("RealESRGAN_x4plus.onnx");
+        AppLogger.log("Model cached: " + modelFile.getAbsolutePath() + " (" + modelFile.length() + " bytes)");
 
         if (callback != null) {
-            callback.onProgress(5, "Initializing XNNPACK SIMD AI engine...", null);
+            callback.onProgress(5, "Initializing AI inference engine...", null);
         }
 
-        // IMPORTANT: Do NOT call options.addNnapi(CPU_DISABLED) on MediaTek Dimensity / Android 16!
-        // MediaTek's NNAPI HAL throws a native C++ SIGABRT abort when CPU_DISABLED is combined with dynamic ONNX graphs.
-        // Instead, use XNNPACK + ALL_OPT across CPU cores, which never aborts natively and runs reliably.
-        int cores = Math.max(4, Math.min(8, Runtime.getRuntime().availableProcessors()));
+        // Use standard SessionOptions WITHOUT addXnnpack or addNnapi so native C++ never aborts on Android 16
+        int cores = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
         OrtSession.SessionOptions options = new OrtSession.SessionOptions();
-        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT);
         options.setIntraOpNumThreads(cores);
 
-        try {
-            options.addXnnpack(Collections.singletonMap("intra_op_num_threads", String.valueOf(cores)));
-            AppLogger.log("Configured XNNPACK SIMD provider with " + cores + " threads.");
-        } catch (Throwable xnnEx) {
-            AppLogger.error("XNNPACK flag skipped, using standard CPU threads", xnnEx);
-        }
-
-        AppLogger.log("Calling ortEnv.createSession...");
+        AppLogger.log("Calling ortEnv.createSession (BASIC_OPT, threads=" + cores + ")...");
         ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
         AppLogger.log("OrtSession created successfully!");
 
@@ -136,15 +129,20 @@ public class VideoUpscaleProcessor {
             initModel(callback);
         }
 
+        AppLogger.log("Step 1: Opening MediaMetadataRetriever...");
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         retriever.setDataSource(context, inputUri);
 
-        int rawW = Integer.parseInt(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
-        int rawH = Integer.parseInt(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+        String wStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+        String hStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
         String rotStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
-        int rotation = (rotStr != null) ? Integer.parseInt(rotStr) : 0;
-        long durationMs = Long.parseLong(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
+        String durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
         retriever.release();
+
+        int rawW = Integer.parseInt(wStr);
+        int rawH = Integer.parseInt(hStr);
+        int rotation = (rotStr != null) ? Integer.parseInt(rotStr) : 0;
+        long durationMs = Long.parseLong(durStr);
 
         int displayW = (rotation == 90 || rotation == 270) ? rawH : rawW;
         int displayH = (rotation == 90 || rotation == 270) ? rawW : rawH;
@@ -160,6 +158,8 @@ public class VideoUpscaleProcessor {
         }
         targetW = (targetW / 16) * 16;
         targetH = (targetH / 16) * 16;
+
+        AppLogger.log("Step 2: Metadata parsed -> raw=" + rawW + "x" + rawH + ", rot=" + rotation + ", display=" + displayW + "x" + displayH + ", target4K=" + targetW + "x" + targetH + ", durationMs=" + durationMs);
 
         MediaExtractor extractor = new MediaExtractor();
         extractor.setDataSource(context, inputUri, null);
@@ -185,24 +185,39 @@ public class VideoUpscaleProcessor {
             sourceFps = sourceFormat.getInteger(MediaFormat.KEY_FRAME_RATE);
         }
         int totalFrames = Math.max(1, (int) Math.round((durationMs / 1000.0) * sourceFps));
+        AppLogger.log("Step 3: Extractor ready -> fps=" + sourceFps + ", totalFrames=" + totalFrames);
 
-        AppLogger.log("Source: " + displayW + "x" + displayH + " (raw " + rawW + "x" + rawH + ", rot=" + rotation + "), durationMs=" + durationMs + ", fps=" + sourceFps + ", totalFrames=" + totalFrames);
-        AppLogger.log("Target 4K preserving aspect ratio: " + targetW + "x" + targetH);
+        // Configure encoder (try HEVC 4K first, fall back to AVC/H.264 if device encoder rejects 4K HEVC)
+        MediaCodec encoder = null;
+        Surface encoderSurface = null;
+        String[] candidateMimes = new String[]{MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC};
+        for (String mime : candidateMimes) {
+            try {
+                AppLogger.log("Trying encoder " + mime + " at " + targetW + "x" + targetH + "...");
+                MediaFormat outFormat = MediaFormat.createVideoFormat(mime, targetW, targetH);
+                outFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                outFormat.setInteger(MediaFormat.KEY_BIT_RATE, 35_000_000);
+                outFormat.setInteger(MediaFormat.KEY_FRAME_RATE, sourceFps);
+                outFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+                outFormat.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
 
-        MediaFormat outFormat = MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_HEVC, targetW, targetH);
-        outFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        outFormat.setInteger(MediaFormat.KEY_BIT_RATE, 40_000_000);
-        outFormat.setInteger(MediaFormat.KEY_FRAME_RATE, sourceFps);
-        outFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-        outFormat.setInteger(MediaFormat.KEY_BITRATE_MODE,
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+                MediaCodec trialEncoder = MediaCodec.createEncoderByType(mime);
+                trialEncoder.configure(outFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                Surface trialSurface = trialEncoder.createInputSurface();
+                trialEncoder.start();
 
-        MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC);
-        encoder.configure(outFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        Surface encoderSurface = encoder.createInputSurface();
-        encoder.start();
+                encoder = trialEncoder;
+                encoderSurface = trialSurface;
+                AppLogger.log("Encoder started successfully: " + mime);
+                break;
+            } catch (Throwable encEx) {
+                AppLogger.error("Encoder failed for " + mime, encEx);
+            }
+        }
+        if (encoder == null || encoderSurface == null) {
+            extractor.release();
+            throw new IllegalStateException("No hardware encoder supported " + targetW + "x" + targetH);
+        }
 
         MediaMuxer muxer = new MediaMuxer(outputFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
         int muxerTrackIndex = -1;
@@ -210,11 +225,13 @@ public class VideoUpscaleProcessor {
         MediaCodec.BufferInfo encodeBufferInfo = new MediaCodec.BufferInfo();
 
         String inMime = sourceFormat.getString(MediaFormat.KEY_MIME);
+        AppLogger.log("Step 4: Configuring decoder (" + inMime + ") with ImageReader (" + rawW + "x" + rawH + ")...");
         MediaCodec decoder = MediaCodec.createDecoderByType(inMime);
         ImageReader imageReader = ImageReader.newInstance(
                 rawW, rawH, ImageFormat.YUV_420_888, 2);
         decoder.configure(sourceFormat, imageReader.getSurface(), null, 0);
         decoder.start();
+        AppLogger.log("Decoder started successfully!");
 
         MediaCodec.BufferInfo decodeBufferInfo = new MediaCodec.BufferInfo();
         boolean inputDone = false;
