@@ -8,8 +8,11 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Log;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.FileWriter;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -23,11 +26,19 @@ public class AppLogger {
     private static final String TAG = "AIVideoUpscaler";
     private static final StringBuilder LOG_BUFFER = new StringBuilder();
     private static final SimpleDateFormat TIME_FMT = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
+    private static File persistentLogFile = null;
+
+    public static synchronized void init(Context context) {
+        if (persistentLogFile == null && context != null) {
+            persistentLogFile = new File(context.getCacheDir(), "last_session_log.txt");
+        }
+    }
 
     public static synchronized void log(String message) {
         String line = TIME_FMT.format(new Date()) + " | " + message;
         Log.d(TAG, line);
         LOG_BUFFER.append(line).append("\n");
+        appendToDisk(line + "\n");
     }
 
     public static synchronized void error(String message, Throwable t) {
@@ -38,17 +49,48 @@ public class AppLogger {
         String line = TIME_FMT.format(new Date()) + " | ERROR: " + message + "\n" + sw.toString();
         Log.e(TAG, line);
         LOG_BUFFER.append(line).append("\n");
+        appendToDisk(line + "\n");
+    }
+
+    private static void appendToDisk(String text) {
+        if (persistentLogFile == null) return;
+        try (FileWriter fw = new FileWriter(persistentLogFile, true)) {
+            fw.write(text);
+            fw.flush();
+        } catch (Throwable ignored) {
+        }
     }
 
     public static synchronized String getLogs() {
-        return LOG_BUFFER.toString();
+        if (LOG_BUFFER.length() > 0) {
+            return LOG_BUFFER.toString();
+        }
+        if (persistentLogFile != null && persistentLogFile.exists()) {
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new FileReader(persistentLogFile))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line).append("\n");
+                }
+            } catch (Throwable ignored) {
+            }
+            return sb.toString();
+        }
+        return "";
     }
 
     public static synchronized void clear() {
         LOG_BUFFER.setLength(0);
+        if (persistentLogFile != null && persistentLogFile.exists()) {
+            try (FileWriter fw = new FileWriter(persistentLogFile, false)) {
+                fw.write("");
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public static synchronized String saveLogsToDownloads(Context context) throws Exception {
+        init(context);
         String fileName = "upscaler_debug_log_" + System.currentTimeMillis() + ".txt";
         String header = "Device: " + Build.MANUFACTURER + " " + Build.MODEL
                 + " (Android " + Build.VERSION.RELEASE + ", SDK " + Build.VERSION.SDK_INT + ")\n"
