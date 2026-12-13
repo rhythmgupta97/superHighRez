@@ -105,7 +105,6 @@ public class VideoUpscaleProcessor {
             callback.onProgress(5, "Initializing AI inference engine...", null);
         }
 
-        // Use standard SessionOptions WITHOUT addXnnpack or addNnapi so native C++ never aborts on Android 16
         int cores = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
         OrtSession.SessionOptions options = new OrtSession.SessionOptions();
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT);
@@ -187,7 +186,6 @@ public class VideoUpscaleProcessor {
         int totalFrames = Math.max(1, (int) Math.round((durationMs / 1000.0) * sourceFps));
         AppLogger.log("Step 3: Extractor ready -> fps=" + sourceFps + ", totalFrames=" + totalFrames);
 
-        // Configure encoder (try HEVC 4K first, fall back to AVC/H.264 if device encoder rejects 4K HEVC)
         MediaCodec encoder = null;
         Surface encoderSurface = null;
         String[] candidateMimes = new String[]{MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC};
@@ -224,12 +222,14 @@ public class VideoUpscaleProcessor {
         boolean muxerStarted = false;
         MediaCodec.BufferInfo encodeBufferInfo = new MediaCodec.BufferInfo();
 
+        // Force COLOR_FormatYUV420Flexible so ByteBuffer output works reliably on all MediaTek/Qualcomm decoders
+        // without ImageReader buffer capacity or stride IndexOutOfBounds crashes!
         String inMime = sourceFormat.getString(MediaFormat.KEY_MIME);
-        AppLogger.log("Step 4: Configuring decoder (" + inMime + ") with ImageReader (" + rawW + "x" + rawH + ")...");
+        sourceFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+        AppLogger.log("Step 4: Configuring ByteBuffer decoder (" + inMime + ")...");
         MediaCodec decoder = MediaCodec.createDecoderByType(inMime);
-        ImageReader imageReader = ImageReader.newInstance(
-                rawW, rawH, ImageFormat.YUV_420_888, 2);
-        decoder.configure(sourceFormat, imageReader.getSurface(), null, 0);
+        decoder.configure(sourceFormat, null, null, 0);
         decoder.start();
         AppLogger.log("Decoder started successfully!");
 
@@ -261,71 +261,74 @@ public class VideoUpscaleProcessor {
 
             int outBufId = decoder.dequeueOutputBuffer(decodeBufferInfo, 10_000);
             if (outBufId >= 0) {
-                boolean doRender = (decodeBufferInfo.size > 0);
-                decoder.releaseOutputBuffer(outBufId, doRender);
+                boolean hasFrame = (decodeBufferInfo.size > 0);
+                Bitmap rawFrame = null;
 
-                if (doRender) {
-                    Image image = imageReader.acquireLatestImage();
+                if (hasFrame) {
+                    Image image = decoder.getOutputImage(outBufId);
                     if (image != null) {
-                        long frameStartMs = System.currentTimeMillis();
-                        frameIndex++;
-
-                        Bitmap rawFrame = yuvImageToBitmap(image, rotation);
+                        rawFrame = yuvImageToBitmapSafe(image, rotation);
                         image.close();
+                    }
+                }
+                decoder.releaseOutputBuffer(outBufId, false);
 
-                        Bitmap enhancedFrame;
-                        if (useAiModel) {
-                            Bitmap cleanFrame = suppressCompressionBlocks(rawFrame);
-                            rawFrame.recycle();
-                            enhancedFrame = upscaleSinglePassOrTiled(cleanFrame, frameIndex, totalFrames, callback);
-                            cleanFrame.recycle();
-                        } else {
-                            enhancedFrame = resizeWithHighQualityFilter(rawFrame, targetW, targetH);
-                            rawFrame.recycle();
-                            if (argbScratch == null || argbScratch.length != targetW * targetH) {
-                                argbScratch = new int[targetW * targetH];
-                                sharpScratch = new int[targetW * targetH];
-                            }
-                            applyFastSharpenInPlace(enhancedFrame, argbScratch, sharpScratch);
+                if (rawFrame != null) {
+                    long frameStartMs = System.currentTimeMillis();
+                    frameIndex++;
+
+                    Bitmap enhancedFrame;
+                    if (useAiModel) {
+                        Bitmap cleanFrame = suppressCompressionBlocks(rawFrame);
+                        rawFrame.recycle();
+                        enhancedFrame = upscaleSinglePassOrTiled(cleanFrame, frameIndex, totalFrames, callback);
+                        cleanFrame.recycle();
+                    } else {
+                        enhancedFrame = resizeWithHighQualityFilter(rawFrame, targetW, targetH);
+                        rawFrame.recycle();
+                        if (argbScratch == null || argbScratch.length != targetW * targetH) {
+                            argbScratch = new int[targetW * targetH];
+                            sharpScratch = new int[targetW * targetH];
                         }
+                        applyFastSharpenInPlace(enhancedFrame, argbScratch, sharpScratch);
+                    }
 
-                        Bitmap final4KFrame;
-                        if (enhancedFrame.getWidth() == targetW && enhancedFrame.getHeight() == targetH) {
-                            final4KFrame = enhancedFrame;
-                        } else {
-                            final4KFrame = resizeWithHighQualityFilter(enhancedFrame, targetW, targetH);
-                            enhancedFrame.recycle();
-                        }
+                    Bitmap final4KFrame;
+                    if (enhancedFrame.getWidth() == targetW && enhancedFrame.getHeight() == targetH) {
+                        final4KFrame = enhancedFrame;
+                    } else {
+                        final4KFrame = resizeWithHighQualityFilter(enhancedFrame, targetW, targetH);
+                        enhancedFrame.recycle();
+                    }
 
-                        Canvas canvas = encoderSurface.lockCanvas(null);
-                        canvas.drawBitmap(final4KFrame, 0, 0, null);
-                        encoderSurface.unlockCanvasAndPost(canvas);
+                    Canvas canvas = encoderSurface.lockCanvas(null);
+                    canvas.drawBitmap(final4KFrame, 0, 0, null);
+                    encoderSurface.unlockCanvasAndPost(canvas);
 
-                        Bitmap previewThumb = null;
-                        if (callback != null && (frameIndex % 5 == 1 || frameIndex == totalFrames)) {
-                            int thumbW = 480;
-                            int thumbH = Math.max(1, Math.round((480f * targetH) / targetW));
-                            previewThumb = Bitmap.createScaledBitmap(final4KFrame, thumbW, thumbH, false);
-                        }
-                        final4KFrame.recycle();
+                    Bitmap previewThumb = null;
+                    if (callback != null && (frameIndex % 5 == 1 || frameIndex == totalFrames)) {
+                        int thumbW = 480;
+                        int thumbH = Math.max(1, Math.round((480f * targetH) / targetW));
+                        previewThumb = Bitmap.createScaledBitmap(final4KFrame, thumbW, thumbH, false);
+                    }
+                    final4KFrame.recycle();
 
-                        muxerTrackIndex = drainEncoder(encoder, muxer, encodeBufferInfo, muxerTrackIndex, muxerStarted, false);
-                        if (muxerTrackIndex >= 0) {
-                            muxerStarted = true;
-                        }
+                    muxerTrackIndex = drainEncoder(encoder, muxer, encodeBufferInfo, muxerTrackIndex, muxerStarted, false);
+                    if (muxerTrackIndex >= 0) {
+                        muxerStarted = true;
+                    }
 
-                        long frameMs = System.currentTimeMillis() - frameStartMs;
-                        long avgMs = (System.currentTimeMillis() - renderStartMs) / frameIndex;
-                        int estTotal = Math.max(totalFrames, frameIndex);
-                        long remainingSec = ((estTotal - frameIndex) * avgMs) / 1000L;
+                    long frameMs = System.currentTimeMillis() - frameStartMs;
+                    long avgMs = (System.currentTimeMillis() - renderStartMs) / frameIndex;
+                    int estTotal = Math.max(totalFrames, frameIndex);
+                    long remainingSec = ((estTotal - frameIndex) * avgMs) / 1000L;
 
-                        AppLogger.log("Frame " + frameIndex + "/" + estTotal + " done in " + frameMs + "ms (ETA: " + formatEta(remainingSec) + ")");
+                    AppLogger.log("Frame " + frameIndex + "/" + estTotal + " done in " + frameMs + "ms (ETA: " + formatEta(remainingSec) + ")");
 
-                        if (callback != null) {
-                            int percent = Math.min(98, 10 + (int) ((frameIndex / (float) estTotal) * 88));
-                            String status = "Frame " + frameIndex + "/" + estTotal + " (" + String.format("%.2fs", frameMs / 1000.0) + "/f • ETA " + formatEta(remainingSec) + ")";
-                            callback.onProgress(percent, status, previewThumb);
-                        }
+                    if (callback != null) {
+                        int percent = Math.min(98, 10 + (int) ((frameIndex / (float) estTotal) * 88));
+                        String status = "Frame " + frameIndex + "/" + estTotal + " (" + String.format("%.2fs", frameMs / 1000.0) + "/f • ETA " + formatEta(remainingSec) + ")";
+                        callback.onProgress(percent, status, previewThumb);
                     }
                 }
 
@@ -337,7 +340,6 @@ public class VideoUpscaleProcessor {
 
         decoder.stop();
         decoder.release();
-        imageReader.close();
         extractor.release();
 
         encoder.signalEndOfInputStream();
@@ -352,33 +354,48 @@ public class VideoUpscaleProcessor {
         AppLogger.log("Finished! Total frames rendered: " + frameIndex + " at " + targetW + "x" + targetH + " @" + sourceFps + "fps");
     }
 
-    private Bitmap yuvImageToBitmap(Image image, int rotationDegrees) {
-        int width = image.getWidth();
-        int height = image.getHeight();
-        Image.Plane[] planes = image.getPlanes();
+    /**
+     * Safe YUV_420_888 to ARGB converter that respects image.getCropRect() and buffer limits
+     * so padded hardware decoder strides never trigger IndexOutOfBoundsException.
+     */
+    private Bitmap yuvImageToBitmapSafe(Image image, int rotationDegrees) {
+        android.graphics.Rect crop = image.getCropRect();
+        int width = crop.width();
+        int height = crop.height();
+        int cropLeft = crop.left;
+        int cropTop = crop.top;
 
+        Image.Plane[] planes = image.getPlanes();
         ByteBuffer yBuf = planes[0].getBuffer();
         ByteBuffer uBuf = planes[1].getBuffer();
         ByteBuffer vBuf = planes[2].getBuffer();
 
         int yRowStride = planes[0].getRowStride();
+        int yPixelStride = planes[0].getPixelStride();
         int uvRowStride = planes[1].getRowStride();
         int uvPixelStride = planes[1].getPixelStride();
+
+        int yLimit = yBuf.limit();
+        int uLimit = uBuf.limit();
+        int vLimit = vBuf.limit();
 
         int[] argb = new int[width * height];
 
         for (int y = 0; y < height; y++) {
-            int yRowOffset = y * yRowStride;
-            int uvRowOffset = (y >> 1) * uvRowStride;
+            int srcY = cropTop + y;
+            int yRowOffset = srcY * yRowStride;
+            int uvRowOffset = (srcY >> 1) * uvRowStride;
             int outRowOffset = y * width;
 
             for (int x = 0; x < width; x++) {
-                int yVal = (yBuf.get(yRowOffset + x) & 0xFF) - 16;
+                int srcX = cropLeft + x;
+                int yIdx = yRowOffset + srcX * yPixelStride;
+                int yVal = (yIdx < yLimit) ? ((yBuf.get(yIdx) & 0xFF) - 16) : 0;
                 if (yVal < 0) yVal = 0;
 
-                int uvIdx = uvRowOffset + (x >> 1) * uvPixelStride;
-                int uVal = (uBuf.get(uvIdx) & 0xFF) - 128;
-                int vVal = (vBuf.get(uvIdx) & 0xFF) - 128;
+                int uvIdx = uvRowOffset + (srcX >> 1) * uvPixelStride;
+                int uVal = (uvIdx < uLimit) ? ((uBuf.get(uvIdx) & 0xFF) - 128) : 0;
+                int vVal = (uvIdx < vLimit) ? ((vBuf.get(uvIdx) & 0xFF) - 128) : 0;
 
                 int y1192 = 1192 * yVal;
                 int r = (y1192 + 1634 * vVal) >> 10;
