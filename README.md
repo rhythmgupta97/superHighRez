@@ -1,6 +1,6 @@
 # AI Video Upscaler (Android Java)
 
-A complete, ready-to-build native Android application written in **Java** that upscales videos by 2x resolution, enhances edge details, preserves the original audio track, and saves the output MP4 to the device gallery (`Movies/AIVideoUpscaler`).
+A complete, ready-to-build native Android application written in **Java** that enhances video, offers 720p, 1080p, 2K, and 4K output options, and saves the output MP4 to the device gallery (`Movies/AIVideoUpscaler`).
 
 Includes a **GitHub Actions CI workflow** (`.github/workflows/android-build.yml`) so you can push this repository directly to GitHub and automatically compile a downloadable `app-debug.apk` in the cloud without needing Android Studio locally.
 
@@ -9,6 +9,8 @@ Includes a **GitHub Actions CI workflow** (`.github/workflows/android-build.yml`
 - **Dual Upscaling Engine (`SuperResolutionEngine.java`):**
   1. **TensorFlow Lite Neural Mode:** Automatically loads `app/src/main/assets/esrgan.tflite` if present.
   2. **Built-in Fast Detail Enhancer:** Works out of the box with zero external model downloads using Bicubic interpolation + Unsharp Mask edge sharpening.
+- **Flexible output quality:** Choose 720p, 1080p, 2K (1440p), or 4K (2160p) and see an approximate processing-time estimate based on the selected video, output quality, and enhancement model. Actual time varies by device.
+- **Single working help action:** Export diagnostic logs from the Help button when reporting a problem.
 - **Automated GitHub Builds:** Pushing to `main` or `master` triggers GitHub Actions to build `app-debug.apk` and attach it under **Actions -> Artifacts**.
 
 ## How to Push to Git & Build

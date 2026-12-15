@@ -41,8 +41,7 @@ import ai.onnxruntime.OrtSession;
 public class VideoUpscaleProcessor {
 
     private static final int AI_SCALE = 4;
-    private static final int MAX_4K_LONG_EDGE = 3840;
-    private static final int MAX_4K_SHORT_EDGE = 2160;
+    private static final int MAX_OUTPUT_LONG_EDGE = 3840;
 
     private final Context context;
     private OrtEnvironment ortEnv;
@@ -59,12 +58,18 @@ public class VideoUpscaleProcessor {
     public static Uri upscaleVideo(
             Context context,
             Uri inputUri,
-            Object engine,
-            int scaleFactor,
+            int outputLongEdge,
             boolean useAiModel,
             ProgressCallback callback) throws Exception {
 
-        AppLogger.log("Starting 4K upscaleVideo. inputUri=" + inputUri + ", useAiModel=" + useAiModel);
+        if (outputLongEdge != 1280 && outputLongEdge != 1920
+                && outputLongEdge != 2560 && outputLongEdge != MAX_OUTPUT_LONG_EDGE) {
+            throw new IllegalArgumentException("Unsupported output resolution: " + outputLongEdge);
+        }
+
+        String qualityName = getQualityName(outputLongEdge);
+        AppLogger.log("Starting " + qualityName + " upscaleVideo. inputUri=" + inputUri
+                + ", useAiModel=" + useAiModel);
 
         if (callback != null) {
             callback.onProgress(1, "Preparing output folder...", null);
@@ -74,19 +79,50 @@ public class VideoUpscaleProcessor {
         if (!outDir.exists()) {
             outDir.mkdirs();
         }
-        File outputFile = new File(outDir, "upscaled_4k_" + System.currentTimeMillis() + ".mp4");
+        File outputFile = new File(outDir, "upscaled_" + qualityName.toLowerCase() + "_"
+                + System.currentTimeMillis() + ".mp4");
         AppLogger.log("Output file path: " + outputFile.getAbsolutePath());
 
         VideoUpscaleProcessor processor = new VideoUpscaleProcessor(context);
         try {
-            processor.upscaleVideoTo4K(inputUri, outputFile, useAiModel, callback);
+            processor.upscaleVideoToResolution(inputUri, outputFile, outputLongEdge, useAiModel, callback);
         } catch (Throwable t) {
-            AppLogger.error("Fatal error inside upscaleVideoTo4K", t);
+            AppLogger.error("Fatal error inside upscaleVideoToResolution", t);
             throw new Exception(t.getMessage(), t);
         } finally {
             processor.close();
         }
         return Uri.fromFile(outputFile);
+    }
+
+    private static String getQualityName(int outputLongEdge) {
+        switch (outputLongEdge) {
+            case 1280:
+                return "720p";
+            case 1920:
+                return "1080p";
+            case 2560:
+                return "2K";
+            case 3840:
+                return "4K";
+            default:
+                throw new IllegalArgumentException("Unsupported output resolution: " + outputLongEdge);
+        }
+    }
+
+    private static int getVideoBitrate(int outputLongEdge) {
+        switch (outputLongEdge) {
+            case 1280:
+                return 5_000_000;
+            case 1920:
+                return 10_000_000;
+            case 2560:
+                return 20_000_000;
+            case 3840:
+                return 35_000_000;
+            default:
+                throw new IllegalArgumentException("Unsupported output resolution: " + outputLongEdge);
+        }
     }
 
     public void initModel(ProgressCallback callback) throws Exception {
@@ -111,7 +147,8 @@ public class VideoUpscaleProcessor {
         AppLogger.log("OrtSession created successfully with " + cores + " threads!");
     }
 
-    public void upscaleVideoTo4K(Uri inputUri, File outputFile, boolean useAiModel, ProgressCallback callback) throws Exception {
+    public void upscaleVideoToResolution(Uri inputUri, File outputFile, int outputLongEdge,
+                                         boolean useAiModel, ProgressCallback callback) throws Exception {
         if (useAiModel && ortSession == null) {
             initModel(callback);
         }
@@ -137,17 +174,17 @@ public class VideoUpscaleProcessor {
         int targetW;
         int targetH;
         if (displayW >= displayH) {
-            targetW = MAX_4K_LONG_EDGE;
-            targetH = Math.round((float) displayH * MAX_4K_LONG_EDGE / displayW);
+            targetW = outputLongEdge;
+            targetH = Math.round((float) displayH * outputLongEdge / displayW);
         } else {
-            targetH = MAX_4K_LONG_EDGE;
-            targetW = Math.round((float) displayW * MAX_4K_LONG_EDGE / displayH);
+            targetH = outputLongEdge;
+            targetW = Math.round((float) displayW * outputLongEdge / displayH);
         }
-        targetW = (targetW + 15) & ~15;
-        targetH = (targetH + 15) & ~15;
+        targetW = Math.max(2, targetW & ~1);
+        targetH = Math.max(2, targetH & ~1);
 
         AppLogger.log("Step 2: Metadata parsed -> raw=" + rawW + "x" + rawH + ", rot=" + rotation
-                + ", display=" + displayW + "x" + displayH + ", target4K=" + targetW + "x" + targetH
+                + ", display=" + displayW + "x" + displayH + ", output=" + targetW + "x" + targetH
                 + ", durationMs=" + durationMs);
 
         MediaExtractor extractor = new MediaExtractor();
@@ -187,7 +224,7 @@ public class VideoUpscaleProcessor {
                 MediaFormat outFormat = MediaFormat.createVideoFormat(mime, targetW, targetH);
                 outFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                         MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-                outFormat.setInteger(MediaFormat.KEY_BIT_RATE, 35_000_000);
+                outFormat.setInteger(MediaFormat.KEY_BIT_RATE, getVideoBitrate(outputLongEdge));
                 outFormat.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
                 outFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 
@@ -268,7 +305,7 @@ public class VideoUpscaleProcessor {
                                 decodedBmp.recycle();
                             }
 
-                            Bitmap final4KBmp;
+                            Bitmap finalBmp;
                             if (useAiModel) {
                                 Bitmap cleanFrame = suppressCompressionBlocks(uprightBmp);
                                 uprightBmp.recycle();
@@ -276,29 +313,29 @@ public class VideoUpscaleProcessor {
                                 Bitmap aiUpscaled = runFullFrameInference(cleanFrame);
                                 cleanFrame.recycle();
 
-                                final4KBmp = resizeWithHighQualityFilter(aiUpscaled, targetW, targetH);
+                                finalBmp = resizeWithHighQualityFilter(aiUpscaled, targetW, targetH);
                                 aiUpscaled.recycle();
                             } else {
-                                final4KBmp = fastSharpenAndScale(uprightBmp, targetW, targetH);
+                                finalBmp = fastSharpenAndScale(uprightBmp, targetW, targetH);
                                 uprightBmp.recycle();
                             }
 
                             // Pace exact presentation timestamps (in nanoseconds) to match original video speed!
                             long ptsNs = frameIndex * frameDurationUs * 1000L;
-                            glRenderer.drawBitmap(final4KBmp, ptsNs);
+                            glRenderer.drawBitmap(finalBmp, ptsNs);
 
                             if (useAiModel && (frameIndex + 1 < estimatedTotalFrames)) {
                                 long nextPtsNs = (frameIndex + 1) * frameDurationUs * 1000L;
-                                glRenderer.drawBitmap(final4KBmp, nextPtsNs);
+                                glRenderer.drawBitmap(finalBmp, nextPtsNs);
                             }
 
                             Bitmap previewThumb = null;
                             if (callback != null && (frameIndex % 4 == 0)) {
                                 int thumbW = Math.max(1, targetW / 6);
                                 int thumbH = Math.max(1, targetH / 6);
-                                previewThumb = Bitmap.createScaledBitmap(final4KBmp, thumbW, thumbH, true);
+                                previewThumb = Bitmap.createScaledBitmap(finalBmp, thumbW, thumbH, true);
                             }
-                            final4KBmp.recycle();
+                            finalBmp.recycle();
 
                             muxerTrackIndex = drainEncoder(encoder, muxer, encBufferInfo, muxerTrackIndex, muxerStarted, false);
                             if (muxerTrackIndex >= 0) {
@@ -330,7 +367,7 @@ public class VideoUpscaleProcessor {
         }
 
         if (callback != null) {
-            callback.onProgress(99, "Finalizing 4K MP4 video...", null);
+            callback.onProgress(99, "Finalizing " + getQualityName(outputLongEdge) + " MP4 video...", null);
         }
 
         encoder.signalEndOfInputStream();
