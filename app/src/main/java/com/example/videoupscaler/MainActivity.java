@@ -707,15 +707,15 @@ public class MainActivity extends AppCompatActivity {
             this.qualityName = qualityName;
             this.useAiModel = useAiModel;
         }
+    }
 
-        private static class VideoSelection {
-            final Uri uri;
-            final String name;
+    private static class VideoSelection {
+        final Uri uri;
+        final String name;
 
-            VideoSelection(Uri uri, String name) {
-                this.uri = uri;
-                this.name = name;
-            }
+        VideoSelection(Uri uri, String name) {
+            this.uri = uri;
+            this.name = name;
         }
     }
 }
