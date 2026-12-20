@@ -1,9 +1,13 @@
 <resources>
-    <style name="Theme.AIVideoUpscaler" parent="Theme.MaterialComponents.DayNight.DarkActionBar">
-        <item name="colorPrimary">#1E88E5</item>
-        <item name="colorPrimaryVariant">#1565C0</item>
+    <style name="Theme.AIVideoUpscaler" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#237FE8</item>
+        <item name="colorPrimaryVariant">#185FB5</item>
         <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">#00ACC1</item>
-        <item name="colorOnSecondary">#000000</item>
+        <item name="colorSecondary">#42D9E8</item>
+        <item name="colorOnSecondary">#101A35</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#0B1020</item>
+        <item name="android:navigationBarColor">#080C16</item>
+        <item name="android:windowBackground">#0B1020</item>
     </style>
 </resources>

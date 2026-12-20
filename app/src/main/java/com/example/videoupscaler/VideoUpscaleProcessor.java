@@ -33,6 +33,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.Collections;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
@@ -60,6 +62,7 @@ public class VideoUpscaleProcessor {
             Uri inputUri,
             int outputLongEdge,
             boolean useAiModel,
+            AtomicBoolean cancellation,
             ProgressCallback callback) throws Exception {
 
         if (outputLongEdge != 1280 && outputLongEdge != 1920
@@ -75,24 +78,49 @@ public class VideoUpscaleProcessor {
             callback.onProgress(1, "Preparing output folder...", null);
         }
 
-        File outDir = new File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "AIVideoUpscaler");
-        if (!outDir.exists()) {
-            outDir.mkdirs();
+        File moviesDirectory = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES);
+        if (moviesDirectory == null) {
+            throw new IllegalStateException("External movies directory is unavailable.");
         }
-        File outputFile = new File(outDir, "upscaled_" + qualityName.toLowerCase() + "_"
-                + System.currentTimeMillis() + ".mp4");
-        AppLogger.log("Output file path: " + outputFile.getAbsolutePath());
+        File outDir = new File(moviesDirectory, "AIVideoUpscaler");
+        if (!outDir.exists() && !outDir.mkdirs()) {
+            throw new IllegalStateException("Could not create output folder: " + outDir.getAbsolutePath());
+        }
+        String outputName = "upscaled_" + qualityName.toLowerCase() + "_"
+                + System.currentTimeMillis();
+        File temporaryFile = new File(outDir, outputName + ".part.mp4");
+        File outputFile = new File(outDir, outputName + ".mp4");
+        if (cancellation.get()) {
+            throw new CancellationException("Video enhancement canceled.");
+        }
+        AppLogger.log("Temporary output file path: " + temporaryFile.getAbsolutePath());
 
         VideoUpscaleProcessor processor = new VideoUpscaleProcessor(context);
         try {
-            processor.upscaleVideoToResolution(inputUri, outputFile, outputLongEdge, useAiModel, callback);
+            processor.upscaleVideoToResolution(inputUri, temporaryFile, outputLongEdge,
+                    useAiModel, cancellation, callback);
+            if (cancellation.get()) {
+                throw new CancellationException("Video enhancement canceled.");
+            }
+            if (!temporaryFile.renameTo(outputFile)) {
+                throw new IllegalStateException("Could not finalize enhanced video output.");
+            }
+            return Uri.fromFile(outputFile);
         } catch (Throwable t) {
             AppLogger.error("Fatal error inside upscaleVideoToResolution", t);
+            if (temporaryFile.exists() && !temporaryFile.delete()) {
+                AppLogger.log("Could not remove incomplete video output: " + temporaryFile.getAbsolutePath());
+            }
+            if (t instanceof CancellationException) {
+                throw (CancellationException) t;
+            }
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
             throw new Exception(t.getMessage(), t);
         } finally {
             processor.close();
         }
-        return Uri.fromFile(outputFile);
     }
 
     private static String getQualityName(int outputLongEdge) {
@@ -148,7 +176,8 @@ public class VideoUpscaleProcessor {
     }
 
     public void upscaleVideoToResolution(Uri inputUri, File outputFile, int outputLongEdge,
-                                         boolean useAiModel, ProgressCallback callback) throws Exception {
+                                         boolean useAiModel, AtomicBoolean cancellation,
+                                         ProgressCallback callback) throws Exception {
         if (useAiModel && ortSession == null) {
             initModel(callback);
         }
@@ -267,7 +296,7 @@ public class VideoUpscaleProcessor {
 
         int aiStep = useAiModel ? 2 : 1; // Process 12fps AI keyframes & hold 2 ticks to cut AI time by 50%
 
-        while (!outputDone) {
+        while (!outputDone && !cancellation.get()) {
             if (!inputDone) {
                 int inBufId = decoder.dequeueInputBuffer(10_000);
                 if (inBufId >= 0) {
@@ -367,7 +396,9 @@ public class VideoUpscaleProcessor {
         }
 
         if (callback != null) {
-            callback.onProgress(99, "Finalizing " + getQualityName(outputLongEdge) + " MP4 video...", null);
+            callback.onProgress(99, cancellation.get()
+                    ? "Cleaning up canceled output..."
+                    : "Finalizing " + getQualityName(outputLongEdge) + " MP4 video...", null);
         }
 
         encoder.signalEndOfInputStream();
@@ -386,6 +417,9 @@ public class VideoUpscaleProcessor {
         }
         AppLogger.log("Upscaling completed! Total frames written=" + frameIndex + ", total time="
                 + ((System.currentTimeMillis() - startTimeMs) / 1000L) + "s");
+        if (cancellation.get()) {
+            throw new CancellationException("Video enhancement canceled.");
+        }
     }
 
     /**
