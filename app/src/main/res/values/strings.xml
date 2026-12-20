@@ -2,8 +2,8 @@
     <string name="app_name">Clarix</string>
     <string name="brand_name">Clarix</string>
     <string name="brand_tagline">AI video enhancement</string>
-    <string name="replay_intro">Play app introduction</string>
-    <string name="minimize_intro">Minimize introduction</string>
+    <string name="app_logo">Clarix app logo</string>
+    <string name="app_introduction">Clarix introduction video</string>
     <string name="select_videos_title">Your videos, enhanced</string>
     <string name="select_videos_hint">Choose one or more videos. You can add more while the queue is running.</string>
     <string name="add_videos">Add videos</string>
@@ -11,9 +11,13 @@
     <string name="estimate_select_video">Estimated time: select a video</string>
     <string name="output_quality">Output quality</string>
     <string name="enhancement_model">Enhancement model</string>
-    <string name="settings_hint">These settings apply to videos added from now on.</string>
+    <string name="settings_hint">Confirm to add the selected videos with these settings.</string>
+    <string name="confirm_enhancement">OK - add to queue</string>
     <string name="help_export_logs">Help / export debug logs</string>
     <string name="queue_title">Enhancement queue</string>
+    <string name="live_preview_title">Live preview</string>
+    <string name="live_preview_description">Latest enhanced video frame</string>
+    <string name="preview_waiting">The enhanced preview will appear when processing starts.</string>
     <string name="queue_empty">Your queue is empty. Add videos to get started.</string>
     <string name="ready">Ready</string>
     <string name="start_queue">Start queue</string>

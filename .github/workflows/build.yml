@@ -29,9 +29,9 @@ jobs:
       - name: Download Fast Real-ESRGAN General x4v3 ONNX Model
         run: |
           mkdir -p app/src/main/assets
-          curl -fL -o app/src/main/assets/RealESRGAN_x4plus.onnx "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx"
-          ls -lh app/src/main/assets/RealESRGAN_x4plus.onnx
-          if [ $(stat -c%s "app/src/main/assets/RealESRGAN_x4plus.onnx") -lt 1000000 ]; then
+          curl -fL -o app/src/main/assets/realesr_general_x4v3.onnx "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx"
+          ls -lh app/src/main/assets/realesr_general_x4v3.onnx
+          if [ $(stat -c%s "app/src/main/assets/realesr_general_x4v3.onnx") -lt 1000000 ]; then
             echo "Error: Downloaded file is too small to be a valid ONNX model!"
             exit 1
           fi

@@ -33,12 +33,15 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import ai.onnxruntime.OrtException;
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
+import ai.onnxruntime.providers.NNAPIFlags;
 
 public class VideoUpscaleProcessor {
 
@@ -48,6 +51,13 @@ public class VideoUpscaleProcessor {
     private final Context context;
     private OrtEnvironment ortEnv;
     private OrtSession ortSession;
+    private String inferenceInputName;
+    private int[] decodedPixels;
+    private byte[] yPlaneData;
+    private byte[] uPlaneData;
+    private byte[] vPlaneData;
+    private int[] inferencePixels;
+    private FloatBuffer inferenceFloatBuffer;
 
     public interface ProgressCallback {
         void onProgress(int percent, String status, Bitmap latestFrame);
@@ -158,21 +168,41 @@ public class VideoUpscaleProcessor {
             callback.onProgress(2, "Preparing AI model...", null);
         }
         ortEnv = OrtEnvironment.getEnvironment();
-        File modelFile = copyAssetToCache("RealESRGAN_x4plus.onnx");
+        File modelFile = copyAssetToCache("realesr_general_x4v3.onnx");
         AppLogger.log("Model cached: " + modelFile.getAbsolutePath() + " (" + modelFile.length() + " bytes)");
 
         if (callback != null) {
             callback.onProgress(5, "Initializing multi-core AI engine...", null);
         }
 
+        int cores = Math.max(4, Runtime.getRuntime().availableProcessors());
+        try (OrtSession.SessionOptions options = createSessionOptions(cores)) {
+            options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16));
+            ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
+            AppLogger.log("ONNX Runtime session created with NNAPI FP16 enabled; intra-op threads="
+                    + cores + ".");
+        } catch (OrtException nnapiFailure) {
+            AppLogger.error("NNAPI session initialization failed; retrying with CPU execution", nnapiFailure);
+            if (callback != null) {
+                callback.onProgress(5, "NNAPI unavailable; using CPU fallback...", null);
+            }
+        }
+
+        if (ortSession == null) {
+            try (OrtSession.SessionOptions options = createSessionOptions(cores)) {
+                ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
+            }
+            AppLogger.log("ONNX Runtime CPU fallback session created with " + cores + " threads.");
+        }
+        inferenceInputName = ortSession.getInputNames().iterator().next();
+    }
+
+    private OrtSession.SessionOptions createSessionOptions(int cores) throws OrtException {
         OrtSession.SessionOptions options = new OrtSession.SessionOptions();
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-        int cores = Math.max(4, Runtime.getRuntime().availableProcessors());
         options.setIntraOpNumThreads(cores);
         options.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL);
-
-        ortSession = ortEnv.createSession(modelFile.getAbsolutePath(), options);
-        AppLogger.log("OrtSession created successfully with " + cores + " threads!");
+        return options;
     }
 
     public void upscaleVideoToResolution(Uri inputUri, File outputFile, int outputLongEdge,
@@ -336,12 +366,8 @@ public class VideoUpscaleProcessor {
 
                             Bitmap finalBmp;
                             if (useAiModel) {
-                                Bitmap cleanFrame = suppressCompressionBlocks(uprightBmp);
+                                Bitmap aiUpscaled = runFullFrameInference(uprightBmp);
                                 uprightBmp.recycle();
-
-                                Bitmap aiUpscaled = runFullFrameInference(cleanFrame);
-                                cleanFrame.recycle();
-
                                 finalBmp = resizeWithHighQualityFilter(aiUpscaled, targetW, targetH);
                                 aiUpscaled.recycle();
                             } else {
@@ -569,27 +595,37 @@ public class VideoUpscaleProcessor {
         int w = frame.getWidth();
         int h = frame.getHeight();
         int area = w * h;
-        int[] pixels = new int[area];
-        frame.getPixels(pixels, 0, w, 0, 0, w, h);
+        if (inferencePixels == null || inferencePixels.length < area) {
+            inferencePixels = new int[area];
+        }
+        frame.getPixels(inferencePixels, 0, w, 0, 0, w, h);
 
         long[] shape = new long[]{1, 3, h, w};
-        String inputName = ortSession.getInputNames().iterator().next();
-
-        FloatBuffer fp32Buffer = FloatBuffer.allocate(3 * area);
-        float[] bufArr = fp32Buffer.array();
-        int gOffset = area;
-        int bOffset = 2 * area;
+        int tensorElements = 3 * area;
+        if (inferenceFloatBuffer == null || inferenceFloatBuffer.capacity() < tensorElements) {
+            inferenceFloatBuffer = ByteBuffer.allocateDirect(tensorElements * Float.BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+        }
+        FloatBuffer fp32Buffer = inferenceFloatBuffer;
+        fp32Buffer.clear();
+        fp32Buffer.limit(tensorElements);
         final float inv255 = 1.0f / 255.0f;
 
         for (int i = 0; i < area; i++) {
-            int pixel = pixels[i];
-            bufArr[i] = ((pixel >> 16) & 0xFF) * inv255;
-            bufArr[gOffset + i] = ((pixel >> 8) & 0xFF) * inv255;
-            bufArr[bOffset + i] = (pixel & 0xFF) * inv255;
+            int pixel = inferencePixels[i];
+            fp32Buffer.put(((pixel >> 16) & 0xFF) * inv255);
         }
+        for (int i = 0; i < area; i++) {
+            fp32Buffer.put(((inferencePixels[i] >> 8) & 0xFF) * inv255);
+        }
+        for (int i = 0; i < area; i++) {
+            fp32Buffer.put((inferencePixels[i] & 0xFF) * inv255);
+        }
+        fp32Buffer.flip();
 
         try (OnnxTensor tensor = OnnxTensor.createTensor(ortEnv, fp32Buffer, shape);
-             OrtSession.Result results = ortSession.run(Collections.singletonMap(inputName, tensor))) {
+             OrtSession.Result results = ortSession.run(
+                     Collections.singletonMap(inferenceInputName, tensor))) {
 
             OnnxTensor outTensor = (OnnxTensor) results.get(0);
             int outW = w * AI_SCALE;
@@ -677,11 +713,14 @@ public class VideoUpscaleProcessor {
         int vRowStride = planes[2].getRowStride();
         int vPixelStride = planes[2].getPixelStride();
 
-        int yLimit = yBuf.limit();
-        int uLimit = uBuf.limit();
-        int vLimit = vBuf.limit();
+        yPlaneData = copyPlane(yBuf, yPlaneData);
+        uPlaneData = copyPlane(uBuf, uPlaneData);
+        vPlaneData = copyPlane(vBuf, vPlaneData);
 
-        int[] argb = new int[width * height];
+        int pixelCount = width * height;
+        if (decodedPixels == null || decodedPixels.length < pixelCount) {
+            decodedPixels = new int[pixelCount];
+        }
         int outIdx = 0;
 
         for (int row = 0; row < height; row++) {
@@ -698,9 +737,11 @@ public class VideoUpscaleProcessor {
                 int uIdx = uRowOffset + uvCol * uPixelStride;
                 int vIdx = vRowOffset + uvCol * vPixelStride;
 
-                int yVal = (yIdx >= 0 && yIdx < yLimit) ? (yBuf.get(yIdx) & 0xFF) : 16;
-                int uVal = (uIdx >= 0 && uIdx < uLimit) ? ((uBuf.get(uIdx) & 0xFF) - 128) : 0;
-                int vVal = (vIdx >= 0 && vIdx < vLimit) ? ((vBuf.get(vIdx) & 0xFF) - 128) : 0;
+                int yVal = (yIdx >= 0 && yIdx < yPlaneData.length) ? (yPlaneData[yIdx] & 0xFF) : 16;
+                int uVal = (uIdx >= 0 && uIdx < uPlaneData.length)
+                        ? ((uPlaneData[uIdx] & 0xFF) - 128) : 0;
+                int vVal = (vIdx >= 0 && vIdx < vPlaneData.length)
+                        ? ((vPlaneData[vIdx] & 0xFF) - 128) : 0;
 
                 int c = yVal - 16;
                 if (c < 0) c = 0;
@@ -708,13 +749,24 @@ public class VideoUpscaleProcessor {
                 int g = (298 * c - 100 * uVal - 208 * vVal + 128) >> 8;
                 int b = (298 * c + 516 * uVal + 128) >> 8;
 
-                argb[outIdx++] = 0xFF000000 | (clamp(r) << 16) | (clamp(g) << 8) | clamp(b);
+                decodedPixels[outIdx++] = 0xFF000000 | (clamp(r) << 16) | (clamp(g) << 8) | clamp(b);
             }
         }
 
         Bitmap bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        bmp.setPixels(argb, 0, width, 0, 0, width, height);
+        bmp.setPixels(decodedPixels, 0, width, 0, 0, width, height);
         return bmp;
+    }
+
+    private byte[] copyPlane(ByteBuffer source, byte[] reuse) {
+        int size = source.limit();
+        if (reuse == null || reuse.length < size) {
+            reuse = new byte[size];
+        }
+        ByteBuffer copy = source.duplicate();
+        copy.position(0);
+        copy.get(reuse, 0, size);
+        return reuse;
     }
 
     private Bitmap rotateBitmapIfNeeded(Bitmap src, int rotation) {
@@ -722,15 +774,6 @@ public class VideoUpscaleProcessor {
         Matrix matrix = new Matrix();
         matrix.postRotate(rotation);
         return Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), matrix, true);
-    }
-
-    private Bitmap suppressCompressionBlocks(Bitmap src) {
-        int downW = Math.max(1, (int) (src.getWidth() * 0.94f));
-        int downH = Math.max(1, (int) (src.getHeight() * 0.94f));
-        Bitmap temp = Bitmap.createScaledBitmap(src, downW, downH, true);
-        Bitmap cleaned = Bitmap.createScaledBitmap(temp, src.getWidth(), src.getHeight(), true);
-        temp.recycle();
-        return cleaned;
     }
 
     private Bitmap resizeWithHighQualityFilter(Bitmap src, int targetW, int targetH) {
