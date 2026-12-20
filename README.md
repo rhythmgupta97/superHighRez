@@ -5,6 +5,9 @@ A complete, ready-to-build native Android application written in **Java** that e
 Includes a **GitHub Actions CI workflow** (`.github/workflows/android-build.yml`) so you can push this repository directly to GitHub and automatically compile a downloadable `app-debug.apk` in the cloud without needing Android Studio locally.
 
 ## Features
+- **Tabbed, compact interface:** Keep video selection, enhancement settings, and the processing queue on separate non-scrolling screens.
+- **Batch processing:** Select multiple videos, add more while processing, and run them sequentially. Canceling a job removes its temporary output; abandoned temporary files are cleaned up on startup.
+- **App introduction:** Add the intro clip as `app/src/main/res/raw/intro.mp4`. The Clarix logo in the top-left replays it, and the minimize button collapses it.
 - **Native Android Media Pipeline:** Uses `MediaMetadataRetriever`, `MediaCodec` (H.264 hardware encoder), `MediaExtractor`, and `MediaMuxer` to decode, upscale, and re-encode video with original audio.
 - **Dual Upscaling Engine (`SuperResolutionEngine.java`):**
   1. **TensorFlow Lite Neural Mode:** Automatically loads `app/src/main/assets/esrgan.tflite` if present.

@@ -1,9 +1,7 @@
 package com.example.videoupscaler;
 
-import android.Manifest;
 import android.content.ContentValues;
 import android.content.res.AssetFileDescriptor;
-import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
@@ -15,70 +13,92 @@ import android.provider.OpenableColumns;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.ImageView;
 import android.widget.ProgressBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.VideoView;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.core.content.ContextCompat;
+
+import com.google.android.material.tabs.TabLayout;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.OutputStream;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Locale;
+import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends AppCompatActivity {
 
     private Button btnSelectVideo;
     private Button btnUpscale;
+    private Button btnCancel;
     private Button btnHelpLogs;
     private TextView tvSelectedVideo;
     private TextView tvEstimate;
     private TextView tvStatus;
+    private TextView tvQueue;
     private Spinner spinnerMode;
     private Spinner spinnerQuality;
     private ProgressBar progressBar;
-    private ImageView ivPreview;
+    private VideoView introVideo;
+    private View introContainer;
+    private View[] tabPages;
 
     private Uri selectedVideoUri;
     private int estimateRequestId;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService estimateExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService processingExecutor = Executors.newSingleThreadExecutor();
+    private final Queue<VideoJob> videoQueue = new ArrayDeque<>();
+    private AtomicBoolean activeCancellation;
+    private VideoJob activeJob;
+    private boolean processing;
     private static final int[] OUTPUT_LONG_EDGES = {1280, 1920, 2560, 3840};
     private static final String[] QUALITY_OPTIONS = {"720p (HD)", "1080p (Full HD)", "2K (1440p)", "4K (2160p)"};
     private static final String[] MODEL_OPTIONS = {"AI enhancement (slower, more detail)", "Fast enhancement"};
 
-    private final ActivityResultLauncher<String> permissionLauncher =
-            registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
-                if (isGranted) {
-                    openVideoPicker();
-                } else {
-                    AppLogger.log("Storage/Media permission denied by user.");
-                    Toast.makeText(this, "Permission required to select video", Toast.LENGTH_SHORT).show();
-                }
-            });
-
     private final ActivityResultLauncher<String[]> pickVideoLauncher =
-            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
-                if (uri != null) {
-                    selectedVideoUri = uri;
-                    if (tvSelectedVideo != null) {
-                        tvSelectedVideo.setText("Selected: " + getDisplayName(uri));
-                    }
-                    if (tvStatus != null) {
-                        tvStatus.setText("Ready to upscale");
-                    }
-                    if (btnUpscale != null) {
-                        btnUpscale.setEnabled(true);
-                    }
-                    AppLogger.log("Selected video URI: " + uri);
-                    updateEstimate();
+            registerForActivityResult(new ActivityResultContracts.OpenMultipleDocuments(), uris -> {
+                if (uris == null || uris.isEmpty()) {
+                    return;
                 }
+
+                List<String> names = new ArrayList<>();
+                for (Uri uri : uris) {
+                    try {
+                        getContentResolver().takePersistableUriPermission(
+                                uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } catch (SecurityException e) {
+                        AppLogger.log("Persistable video permission unavailable: " + e.getMessage());
+                    }
+                    String name = getDisplayName(uri);
+                    names.add(name);
+                    int qualityIndex = spinnerQuality != null
+                            ? Math.max(0, Math.min(OUTPUT_LONG_EDGES.length - 1,
+                                    spinnerQuality.getSelectedItemPosition()))
+                            : OUTPUT_LONG_EDGES.length - 1;
+                    boolean useAiModel = spinnerMode == null || spinnerMode.getSelectedItemPosition() == 0;
+                    videoQueue.add(new VideoJob(uri, name, OUTPUT_LONG_EDGES[qualityIndex],
+                            QUALITY_OPTIONS[qualityIndex], useAiModel));
+                    AppLogger.log("Queued video URI: " + uri);
+                }
+                selectedVideoUri = uris.get(uris.size() - 1);
+                tvSelectedVideo.setText("Added " + names.size() + " video(s):\n" + String.join("\n", names));
+                tvStatus.setText(processing
+                        ? names.size() + " video(s) queued; processing " + activeJob.name
+                        : names.size() + " video(s) added to queue");
+                updateEstimate();
+                updateQueueDisplay();
             });
 
     @Override
@@ -90,18 +110,66 @@ public class MainActivity extends AppCompatActivity {
 
         btnSelectVideo = findViewById(R.id.btnSelectVideo);
         btnUpscale = findViewById(R.id.btnUpscale);
+        btnCancel = findViewById(R.id.btnCancel);
         btnHelpLogs = findViewById(R.id.btnHelpLogs);
         tvSelectedVideo = findViewById(R.id.tvSelectedFile);
         tvEstimate = findViewById(R.id.tvEstimate);
         tvStatus = findViewById(R.id.tvStatus);
+        tvQueue = findViewById(R.id.tvQueue);
         spinnerMode = findViewById(R.id.spinnerMode);
         spinnerQuality = findViewById(R.id.spinnerQuality);
         progressBar = findViewById(R.id.progressBar);
-        ivPreview = findViewById(R.id.ivPreview);
+        introVideo = findViewById(R.id.introVideo);
+        introContainer = findViewById(R.id.introContainer);
+
+        tabPages = new View[]{
+                findViewById(R.id.pageVideo),
+                findViewById(R.id.pageSettings),
+                findViewById(R.id.pageQueue)
+        };
+        TabLayout tabs = findViewById(R.id.mainTabs);
+        tabs.addTab(tabs.newTab().setText("Videos"));
+        tabs.addTab(tabs.newTab().setText("Enhance"));
+        tabs.addTab(tabs.newTab().setText("Queue"));
+        tabs.addOnTabSelectedListener(new TabLayout.OnTabSelectedListener() {
+            @Override
+            public void onTabSelected(TabLayout.Tab tab) {
+                for (int i = 0; i < tabPages.length; i++) {
+                    tabPages[i].setVisibility(i == tab.getPosition() ? View.VISIBLE : View.GONE);
+                }
+            }
+
+            @Override
+            public void onTabUnselected(TabLayout.Tab tab) {
+            }
+
+            @Override
+            public void onTabReselected(TabLayout.Tab tab) {
+            }
+        });
+
+        findViewById(R.id.btnAppLogo).setOnClickListener(v -> playIntro());
+        findViewById(R.id.btnMinimizeIntro).setOnClickListener(v ->
+                introContainer.setVisibility(View.GONE));
+        introVideo.setOnCompletionListener(mp -> introContainer.setVisibility(View.GONE));
+        introVideo.setOnErrorListener((mp, what, extra) -> {
+            AppLogger.log("Could not play intro video (what=" + what + ", extra=" + extra + ").");
+            introContainer.setVisibility(View.GONE);
+            Toast.makeText(this, "Could not play the introduction video", Toast.LENGTH_SHORT).show();
+            return true;
+        });
+        int introResource = getResources().getIdentifier("intro", "raw", getPackageName());
+        if (introResource != 0) {
+            introVideo.setVideoURI(Uri.parse("android.resource://" + getPackageName() + "/" + introResource));
+            introContainer.setVisibility(View.VISIBLE);
+            introVideo.start();
+        }
+        cleanupAbortedOutputs();
 
         if (spinnerMode != null) {
             ArrayAdapter<String> adapter = new ArrayAdapter<>(
-                    this, android.R.layout.simple_spinner_dropdown_item, MODEL_OPTIONS);
+                    this, R.layout.spinner_item, MODEL_OPTIONS);
+            adapter.setDropDownViewResource(R.layout.spinner_item);
             spinnerMode.setAdapter(adapter);
             spinnerMode.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
                 @Override
@@ -117,7 +185,8 @@ public class MainActivity extends AppCompatActivity {
 
         if (spinnerQuality != null) {
             ArrayAdapter<String> adapter = new ArrayAdapter<>(
-                    this, android.R.layout.simple_spinner_dropdown_item, QUALITY_OPTIONS);
+                    this, R.layout.spinner_item, QUALITY_OPTIONS);
+            adapter.setDropDownViewResource(R.layout.spinner_item);
             spinnerQuality.setAdapter(adapter);
             spinnerQuality.setSelection(3);
             spinnerQuality.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
@@ -132,29 +201,25 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
-        if (btnUpscale != null) {
-            btnUpscale.setEnabled(false);
-            btnUpscale.setOnClickListener(v -> startUpscaling());
-        }
-
-        if (btnSelectVideo != null) {
-            btnSelectVideo.setOnClickListener(v -> checkPermissionAndPickVideo());
-        }
+        btnUpscale.setOnClickListener(v -> processNextQueuedVideo());
+        btnCancel.setOnClickListener(v -> cancelActiveVideo());
+        btnSelectVideo.setOnClickListener(v -> openVideoPicker());
         if (btnHelpLogs != null) {
             btnHelpLogs.setOnClickListener(v -> exportDebugLogs());
         }
+        updateQueueDisplay();
     }
 
-    private void checkPermissionAndPickVideo() {
-        String permission = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-                ? Manifest.permission.READ_MEDIA_VIDEO
-                : Manifest.permission.READ_EXTERNAL_STORAGE;
-
-        if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) {
-            openVideoPicker();
-        } else {
-            permissionLauncher.launch(permission);
+    private void playIntro() {
+        int introResource = getResources().getIdentifier("intro", "raw", getPackageName());
+        if (introResource == 0) {
+            Toast.makeText(this, "Add intro.mp4 to app/src/main/res/raw to play the introduction",
+                    Toast.LENGTH_SHORT).show();
+            return;
         }
+        introVideo.setVideoURI(Uri.parse("android.resource://" + getPackageName() + "/" + introResource));
+        introContainer.setVisibility(View.VISIBLE);
+        introVideo.start();
     }
 
     private void openVideoPicker() {
@@ -190,7 +255,7 @@ public class MainActivity extends AppCompatActivity {
         final boolean useAiModel = spinnerMode == null || spinnerMode.getSelectedItemPosition() == 0;
         tvEstimate.setText("Estimated time: calculating...");
 
-        executor.execute(() -> {
+        estimateExecutor.execute(() -> {
             try {
                 MediaMetadataRetriever retriever = new MediaMetadataRetriever();
                 long durationMs;
@@ -341,75 +406,146 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void startUpscaling() {
-        if (selectedVideoUri == null) {
+    private void processNextQueuedVideo() {
+        if (processing) {
+            return;
+        }
+        VideoJob job = videoQueue.poll();
+        if (job == null) {
+            updateQueueDisplay();
+            tvStatus.setText("Queue is empty");
             return;
         }
 
-        if (btnSelectVideo != null) btnSelectVideo.setEnabled(false);
-        if (btnUpscale != null) btnUpscale.setEnabled(false);
-        if (spinnerMode != null) spinnerMode.setEnabled(false);
-        if (spinnerQuality != null) spinnerQuality.setEnabled(false);
-        if (progressBar != null) {
-            progressBar.setVisibility(View.VISIBLE);
-            progressBar.setProgress(0);
-        }
+        processing = true;
+        activeJob = job;
+        AtomicBoolean cancellation = new AtomicBoolean(false);
+        activeCancellation = cancellation;
+        btnUpscale.setEnabled(false);
+        btnCancel.setEnabled(true);
+        progressBar.setProgress(0);
+        progressBar.setVisibility(View.VISIBLE);
+        tvStatus.setText("Preparing " + job.name);
+        updateQueueDisplay();
 
-        boolean useAiModel = (spinnerMode == null) || (spinnerMode.getSelectedItemPosition() == 0);
-        int qualityIndex = spinnerQuality != null
-                ? Math.max(0, Math.min(OUTPUT_LONG_EDGES.length - 1, spinnerQuality.getSelectedItemPosition()))
-                : OUTPUT_LONG_EDGES.length - 1;
-        int outputLongEdge = OUTPUT_LONG_EDGES[qualityIndex];
-        String qualityName = QUALITY_OPTIONS[qualityIndex];
-        Uri inputUri = selectedVideoUri;
-
-        executor.execute(() -> {
+        processingExecutor.execute(() -> {
+            String result;
+            Uri outputUri = null;
             try {
-                Uri outputUri = VideoUpscaleProcessor.upscaleVideo(
+                outputUri = VideoUpscaleProcessor.upscaleVideo(
                         this,
-                        inputUri,
-                        outputLongEdge,
-                        useAiModel,
+                        job.uri,
+                        job.outputLongEdge,
+                        job.useAiModel,
+                        cancellation,
                         (percent, status, latestFrame) -> runOnUiThread(() -> {
-                            if (progressBar != null) progressBar.setProgress(percent);
-                            if (tvStatus != null) tvStatus.setText(status);
-                            if (ivPreview != null && latestFrame != null) {
-                                ivPreview.setImageBitmap(latestFrame);
-                            }
+                            progressBar.setProgress(percent);
+                            tvStatus.setText(job.name + ": " + status);
                         })
                 );
+                if (cancellation.get()) {
+                    throw new CancellationException("Video enhancement canceled.");
+                }
 
-                Uri galleryUri = copyVideoToPublicGallery(outputUri);
-                AppLogger.log("Saved final " + qualityName + " video to gallery: " + galleryUri);
-
-                runOnUiThread(() -> {
-                    if (progressBar != null) progressBar.setProgress(100);
-                    if (progressBar != null) progressBar.setVisibility(View.GONE);
-                    if (tvStatus != null) tvStatus.setText("Done! Saved to Movies/AIVideoUpscaler");
-                    if (btnSelectVideo != null) btnSelectVideo.setEnabled(true);
-                    if (btnUpscale != null) btnUpscale.setEnabled(true);
-                    if (spinnerMode != null) spinnerMode.setEnabled(true);
-                    if (spinnerQuality != null) spinnerQuality.setEnabled(true);
-                    Toast.makeText(this, qualityName + " enhancement complete!", Toast.LENGTH_LONG).show();
-                });
-
+                Uri galleryUri = copyVideoToPublicGallery(outputUri, cancellation);
+                AppLogger.log("Saved final " + job.qualityName + " video to gallery: " + galleryUri);
+                result = "Done: " + job.name;
             } catch (Throwable t) {
-                AppLogger.error("UI caught upscaling failure", t);
-                runOnUiThread(() -> {
-                    if (tvStatus != null) {
-                        tvStatus.setText("Error: " + t.getClass().getSimpleName() + " - " + t.getMessage());
+                AppLogger.error("Video queue item failed: " + job.name, t);
+                if (cancellation.get() && outputUri != null && outputUri.getPath() != null) {
+                    File canceledOutput = new File(outputUri.getPath());
+                    if (canceledOutput.exists() && !canceledOutput.delete()) {
+                        AppLogger.log("Could not remove canceled video output: "
+                                + canceledOutput.getAbsolutePath());
                     }
-                    if (btnSelectVideo != null) btnSelectVideo.setEnabled(true);
-                    if (btnUpscale != null) btnUpscale.setEnabled(true);
-                    if (spinnerMode != null) spinnerMode.setEnabled(true);
-                    if (spinnerQuality != null) spinnerQuality.setEnabled(true);
-                    if (progressBar != null) progressBar.setVisibility(View.GONE);
-                });
+                }
+                result = cancellation.get()
+                        ? "Canceled: " + job.name + " (temporary output removed)"
+                        : "Error processing " + job.name + ": " + t.getMessage();
             }
+
+            String finalResult = result;
+            runOnUiThread(() -> {
+                progressBar.setVisibility(View.GONE);
+                btnCancel.setEnabled(false);
+                tvStatus.setText(finalResult);
+                processing = false;
+                activeJob = null;
+                activeCancellation = null;
+                updateQueueDisplay();
+                if (!videoQueue.isEmpty()) {
+                    processNextQueuedVideo();
+                }
+            });
         });
     }
 
-    private Uri copyVideoToPublicGallery(Uri sourceFileUri) throws Exception {
+    private void cancelActiveVideo() {
+        if (activeCancellation != null && activeCancellation.compareAndSet(false, true)) {
+            btnCancel.setEnabled(false);
+            tvStatus.setText("Canceling " + (activeJob != null ? activeJob.name : "video")
+                    + " after the current frame...");
+        }
+    }
+
+    private void updateQueueDisplay() {
+        StringBuilder text = new StringBuilder();
+        if (activeJob != null) {
+            text.append("▶  ").append(activeJob.name).append(" — processing\n\n");
+        }
+        int index = 1;
+        for (VideoJob job : videoQueue) {
+            text.append(index++).append(".  ").append(job.name).append('\n');
+        }
+        tvQueue.setText(text.length() == 0 ? getString(R.string.queue_empty) : text.toString().trim());
+        btnUpscale.setEnabled(!processing && !videoQueue.isEmpty());
+    }
+
+    private void cleanupAbortedOutputs() {
+        File parent = getExternalFilesDir(Environment.DIRECTORY_MOVIES);
+        if (parent == null) {
+            AppLogger.log("Could not inspect incomplete video outputs: movies directory unavailable.");
+        } else {
+            File outputDirectory = new File(parent, "AIVideoUpscaler");
+            File[] partialFiles = outputDirectory.listFiles((dir, name) -> name.endsWith(".part.mp4"));
+            if (partialFiles != null) {
+                for (File partialFile : partialFiles) {
+                    if (!partialFile.delete()) {
+                        AppLogger.log("Could not remove incomplete video output: "
+                                + partialFile.getAbsolutePath());
+                    } else {
+                        AppLogger.log("Removed incomplete video output: " + partialFile.getAbsolutePath());
+                    }
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Uri collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            String selection = MediaStore.Video.Media.IS_PENDING + "=? AND "
+                    + MediaStore.Video.Media.RELATIVE_PATH + "=?";
+            try (Cursor cursor = getContentResolver().query(collection,
+                    new String[]{MediaStore.Video.Media._ID}, selection,
+                    new String[]{"1", Environment.DIRECTORY_MOVIES + "/AIVideoUpscaler/"}, null)) {
+                if (cursor != null) {
+                    int idColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID);
+                    while (cursor.moveToNext()) {
+                        Uri pendingUri = Uri.withAppendedPath(
+                                collection, Long.toString(cursor.getLong(idColumn)));
+                        if (getContentResolver().delete(pendingUri, null, null) == 0) {
+                            AppLogger.log("Could not remove incomplete gallery video: " + pendingUri);
+                        } else {
+                            AppLogger.log("Removed incomplete gallery video: " + pendingUri);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                AppLogger.error("Could not clean incomplete gallery videos", e);
+            }
+        }
+    }
+
+    private Uri copyVideoToPublicGallery(Uri sourceFileUri, AtomicBoolean cancellation) throws Exception {
         if (sourceFileUri == null || sourceFileUri.getPath() == null) {
             return sourceFileUri;
         }
@@ -424,17 +560,35 @@ public class MainActivity extends AppCompatActivity {
             values.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
             values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
             values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/AIVideoUpscaler");
+            values.put(MediaStore.Video.Media.IS_PENDING, 1);
 
             Uri collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
             Uri galleryUri = getContentResolver().insert(collection, values);
             if (galleryUri != null) {
-                try (FileInputStream fis = new FileInputStream(sourceFile);
-                     OutputStream os = getContentResolver().openOutputStream(galleryUri)) {
-                    byte[] buffer = new byte[8192];
-                    int read;
-                    while ((read = fis.read(buffer)) != -1) {
-                        os.write(buffer, 0, read);
+                try {
+                    try (FileInputStream fis = new FileInputStream(sourceFile);
+                         OutputStream os = getContentResolver().openOutputStream(galleryUri)) {
+                        if (os == null) {
+                            throw new IllegalStateException("Could not open gallery output stream.");
+                        }
+                        byte[] buffer = new byte[8192];
+                        int read;
+                        while ((read = fis.read(buffer)) != -1) {
+                            if (cancellation.get()) {
+                                throw new CancellationException("Video enhancement canceled.");
+                            }
+                            os.write(buffer, 0, read);
+                        }
                     }
+                    if (cancellation.get()) {
+                        throw new CancellationException("Video enhancement canceled.");
+                    }
+                    ContentValues published = new ContentValues();
+                    published.put(MediaStore.Video.Media.IS_PENDING, 0);
+                    getContentResolver().update(galleryUri, published, null, null);
+                } catch (Exception e) {
+                    getContentResolver().delete(galleryUri, null, null);
+                    throw e;
                 }
                 return galleryUri;
             }
@@ -444,7 +598,27 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (activeCancellation != null) {
+            activeCancellation.set(true);
+        }
         super.onDestroy();
-        executor.shutdownNow();
+        estimateExecutor.shutdownNow();
+        processingExecutor.shutdownNow();
+    }
+
+    private static class VideoJob {
+        final Uri uri;
+        final String name;
+        final int outputLongEdge;
+        final String qualityName;
+        final boolean useAiModel;
+
+        VideoJob(Uri uri, String name, int outputLongEdge, String qualityName, boolean useAiModel) {
+            this.uri = uri;
+            this.name = name;
+            this.outputLongEdge = outputLongEdge;
+            this.qualityName = qualityName;
+            this.useAiModel = useAiModel;
+        }
     }
 }
