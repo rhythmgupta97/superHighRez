@@ -3,6 +3,7 @@ package com.example.videoupscaler;
 import android.content.ContentValues;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
@@ -13,6 +14,7 @@ import android.provider.OpenableColumns;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.ProgressBar;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -43,26 +45,35 @@ public class MainActivity extends AppCompatActivity {
     private Button btnSelectVideo;
     private Button btnUpscale;
     private Button btnCancel;
+    private Button btnCancelPreview;
+    private Button btnConfirmEnhancement;
     private Button btnHelpLogs;
     private TextView tvSelectedVideo;
     private TextView tvEstimate;
     private TextView tvStatus;
     private TextView tvQueue;
+    private TextView tvPreviewStatus;
     private Spinner spinnerMode;
     private Spinner spinnerQuality;
     private ProgressBar progressBar;
+    private ProgressBar previewProgress;
+    private ImageView ivPreview;
     private VideoView introVideo;
-    private View introContainer;
+    private View introOverlay;
     private View[] tabPages;
+    private TabLayout mainTabs;
 
     private Uri selectedVideoUri;
     private int estimateRequestId;
     private final ExecutorService estimateExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService processingExecutor = Executors.newSingleThreadExecutor();
     private final Queue<VideoJob> videoQueue = new ArrayDeque<>();
+    private final List<VideoSelection> stagedVideos = new ArrayList<>();
     private AtomicBoolean activeCancellation;
     private VideoJob activeJob;
+    private Bitmap previewBitmap;
     private boolean processing;
+    private boolean introDismissed;
     private static final int[] OUTPUT_LONG_EDGES = {1280, 1920, 2560, 3840};
     private static final String[] QUALITY_OPTIONS = {"720p (HD)", "1080p (Full HD)", "2K (1440p)", "4K (2160p)"};
     private static final String[] MODEL_OPTIONS = {"AI enhancement (slower, more detail)", "Fast enhancement"};
@@ -83,22 +94,13 @@ public class MainActivity extends AppCompatActivity {
                     }
                     String name = getDisplayName(uri);
                     names.add(name);
-                    int qualityIndex = spinnerQuality != null
-                            ? Math.max(0, Math.min(OUTPUT_LONG_EDGES.length - 1,
-                                    spinnerQuality.getSelectedItemPosition()))
-                            : OUTPUT_LONG_EDGES.length - 1;
-                    boolean useAiModel = spinnerMode == null || spinnerMode.getSelectedItemPosition() == 0;
-                    videoQueue.add(new VideoJob(uri, name, OUTPUT_LONG_EDGES[qualityIndex],
-                            QUALITY_OPTIONS[qualityIndex], useAiModel));
-                    AppLogger.log("Queued video URI: " + uri);
+                    stagedVideos.add(new VideoSelection(uri, name));
+                    AppLogger.log("Selected video URI: " + uri);
                 }
                 selectedVideoUri = uris.get(uris.size() - 1);
-                tvSelectedVideo.setText("Added " + names.size() + " video(s):\n" + String.join("\n", names));
-                tvStatus.setText(processing
-                        ? names.size() + " video(s) queued; processing " + activeJob.name
-                        : names.size() + " video(s) added to queue");
+                renderStagedVideos();
                 updateEstimate();
-                updateQueueDisplay();
+                mainTabs.getTabAt(1).select();
             });
 
     @Override
@@ -111,27 +113,34 @@ public class MainActivity extends AppCompatActivity {
         btnSelectVideo = findViewById(R.id.btnSelectVideo);
         btnUpscale = findViewById(R.id.btnUpscale);
         btnCancel = findViewById(R.id.btnCancel);
+        btnCancelPreview = findViewById(R.id.btnCancelPreview);
+        btnConfirmEnhancement = findViewById(R.id.btnConfirmEnhancement);
         btnHelpLogs = findViewById(R.id.btnHelpLogs);
         tvSelectedVideo = findViewById(R.id.tvSelectedFile);
         tvEstimate = findViewById(R.id.tvEstimate);
         tvStatus = findViewById(R.id.tvStatus);
         tvQueue = findViewById(R.id.tvQueue);
+        tvPreviewStatus = findViewById(R.id.tvPreviewStatus);
         spinnerMode = findViewById(R.id.spinnerMode);
         spinnerQuality = findViewById(R.id.spinnerQuality);
         progressBar = findViewById(R.id.progressBar);
+        previewProgress = findViewById(R.id.previewProgress);
+        ivPreview = findViewById(R.id.ivPreview);
         introVideo = findViewById(R.id.introVideo);
-        introContainer = findViewById(R.id.introContainer);
+        introOverlay = findViewById(R.id.introOverlay);
 
         tabPages = new View[]{
                 findViewById(R.id.pageVideo),
                 findViewById(R.id.pageSettings),
-                findViewById(R.id.pageQueue)
+                findViewById(R.id.pageQueue),
+                findViewById(R.id.pagePreview)
         };
-        TabLayout tabs = findViewById(R.id.mainTabs);
-        tabs.addTab(tabs.newTab().setText("Videos"));
-        tabs.addTab(tabs.newTab().setText("Enhance"));
-        tabs.addTab(tabs.newTab().setText("Queue"));
-        tabs.addOnTabSelectedListener(new TabLayout.OnTabSelectedListener() {
+        mainTabs = findViewById(R.id.mainTabs);
+        mainTabs.addTab(mainTabs.newTab().setText("Videos"));
+        mainTabs.addTab(mainTabs.newTab().setText("Enhance"));
+        mainTabs.addTab(mainTabs.newTab().setText("Queue"));
+        mainTabs.addTab(mainTabs.newTab().setText("Preview"));
+        mainTabs.addOnTabSelectedListener(new TabLayout.OnTabSelectedListener() {
             @Override
             public void onTabSelected(TabLayout.Tab tab) {
                 for (int i = 0; i < tabPages.length; i++) {
@@ -148,21 +157,16 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        findViewById(R.id.btnAppLogo).setOnClickListener(v -> playIntro());
-        findViewById(R.id.btnMinimizeIntro).setOnClickListener(v ->
-                introContainer.setVisibility(View.GONE));
-        introVideo.setOnCompletionListener(mp -> introContainer.setVisibility(View.GONE));
+        introVideo.setOnCompletionListener(mp -> fadeOutIntro());
         introVideo.setOnErrorListener((mp, what, extra) -> {
             AppLogger.log("Could not play intro video (what=" + what + ", extra=" + extra + ").");
-            introContainer.setVisibility(View.GONE);
-            Toast.makeText(this, "Could not play the introduction video", Toast.LENGTH_SHORT).show();
+            fadeOutIntro();
             return true;
         });
-        int introResource = getResources().getIdentifier("intro", "raw", getPackageName());
-        if (introResource != 0) {
-            introVideo.setVideoURI(Uri.parse("android.resource://" + getPackageName() + "/" + introResource));
-            introContainer.setVisibility(View.VISIBLE);
-            introVideo.start();
+        if (savedInstanceState == null) {
+            showIntroOnce();
+        } else {
+            introOverlay.setVisibility(View.GONE);
         }
         cleanupAbortedOutputs();
 
@@ -203,6 +207,8 @@ public class MainActivity extends AppCompatActivity {
 
         btnUpscale.setOnClickListener(v -> processNextQueuedVideo());
         btnCancel.setOnClickListener(v -> cancelActiveVideo());
+        btnCancelPreview.setOnClickListener(v -> cancelActiveVideo());
+        btnConfirmEnhancement.setOnClickListener(v -> confirmEnhancementSettings());
         btnSelectVideo.setOnClickListener(v -> openVideoPicker());
         if (btnHelpLogs != null) {
             btnHelpLogs.setOnClickListener(v -> exportDebugLogs());
@@ -210,16 +216,61 @@ public class MainActivity extends AppCompatActivity {
         updateQueueDisplay();
     }
 
-    private void playIntro() {
-        int introResource = getResources().getIdentifier("intro", "raw", getPackageName());
-        if (introResource == 0) {
-            Toast.makeText(this, "Add intro.mp4 to app/src/main/res/raw to play the introduction",
-                    Toast.LENGTH_SHORT).show();
+    private void showIntroOnce() {
+        introOverlay.setVisibility(View.VISIBLE);
+        introOverlay.setAlpha(1f);
+        introVideo.setVideoURI(Uri.parse("android.resource://" + getPackageName() + "/" + R.raw.intro));
+        introVideo.start();
+    }
+
+    private void fadeOutIntro() {
+        if (introDismissed) {
             return;
         }
-        introVideo.setVideoURI(Uri.parse("android.resource://" + getPackageName() + "/" + introResource));
-        introContainer.setVisibility(View.VISIBLE);
-        introVideo.start();
+        introDismissed = true;
+        introOverlay.animate()
+                .alpha(0f)
+                .setDuration(650)
+                .withEndAction(() -> introOverlay.setVisibility(View.GONE))
+                .start();
+    }
+
+    private void renderStagedVideos() {
+        if (stagedVideos.isEmpty()) {
+            tvSelectedVideo.setText(R.string.no_videos_selected);
+            return;
+        }
+        StringBuilder text = new StringBuilder("Selected for enhancement:\n");
+        for (VideoSelection selection : stagedVideos) {
+            text.append(selection.name).append('\n');
+        }
+        tvSelectedVideo.setText(text.toString().trim());
+        tvStatus.setText(stagedVideos.size() + " video(s) ready for settings");
+    }
+
+    private void confirmEnhancementSettings() {
+        if (stagedVideos.isEmpty()) {
+            Toast.makeText(this, "Select at least one video first", Toast.LENGTH_SHORT).show();
+            mainTabs.getTabAt(0).select();
+            return;
+        }
+
+        int qualityIndex = spinnerQuality != null
+                ? Math.max(0, Math.min(OUTPUT_LONG_EDGES.length - 1, spinnerQuality.getSelectedItemPosition()))
+                : OUTPUT_LONG_EDGES.length - 1;
+        boolean useAiModel = spinnerMode == null || spinnerMode.getSelectedItemPosition() == 0;
+        List<String> queuedNames = new ArrayList<>();
+        for (VideoSelection selection : stagedVideos) {
+            queuedNames.add(selection.name);
+            videoQueue.add(new VideoJob(selection.uri, selection.name, OUTPUT_LONG_EDGES[qualityIndex],
+                    QUALITY_OPTIONS[qualityIndex], useAiModel));
+        }
+        tvSelectedVideo.setText("Added " + queuedNames.size() + " video(s):\n"
+                + String.join("\n", queuedNames));
+        tvStatus.setText(queuedNames.size() + " video(s) added to queue");
+        stagedVideos.clear();
+        updateQueueDisplay();
+        mainTabs.getTabAt(2).select();
     }
 
     private void openVideoPicker() {
@@ -423,10 +474,20 @@ public class MainActivity extends AppCompatActivity {
         activeCancellation = cancellation;
         btnUpscale.setEnabled(false);
         btnCancel.setEnabled(true);
+        btnCancelPreview.setEnabled(true);
         progressBar.setProgress(0);
         progressBar.setVisibility(View.VISIBLE);
+        previewProgress.setProgress(0);
+        previewProgress.setVisibility(View.VISIBLE);
+        tvPreviewStatus.setText(job.name + ": waiting for the first enhanced frame");
+        ivPreview.setImageDrawable(null);
+        if (previewBitmap != null) {
+            previewBitmap.recycle();
+            previewBitmap = null;
+        }
         tvStatus.setText("Preparing " + job.name);
         updateQueueDisplay();
+        mainTabs.getTabAt(3).select();
 
         processingExecutor.execute(() -> {
             String result;
@@ -439,8 +500,25 @@ public class MainActivity extends AppCompatActivity {
                         job.useAiModel,
                         cancellation,
                         (percent, status, latestFrame) -> runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) {
+                                if (latestFrame != null && !latestFrame.isRecycled()) {
+                                    latestFrame.recycle();
+                                }
+                                return;
+                            }
                             progressBar.setProgress(percent);
+                            previewProgress.setProgress(percent);
                             tvStatus.setText(job.name + ": " + status);
+                            tvPreviewStatus.setText(job.name + ": " + status);
+                            if (latestFrame != null) {
+                                Bitmap previousPreview = previewBitmap;
+                                previewBitmap = latestFrame;
+                                ivPreview.setImageBitmap(latestFrame);
+                                if (previousPreview != null && previousPreview != latestFrame
+                                        && !previousPreview.isRecycled()) {
+                                    previousPreview.recycle();
+                                }
+                            }
                         })
                 );
                 if (cancellation.get()) {
@@ -467,8 +545,11 @@ public class MainActivity extends AppCompatActivity {
             String finalResult = result;
             runOnUiThread(() -> {
                 progressBar.setVisibility(View.GONE);
+                previewProgress.setVisibility(View.GONE);
                 btnCancel.setEnabled(false);
+                btnCancelPreview.setEnabled(false);
                 tvStatus.setText(finalResult);
+                tvPreviewStatus.setText(finalResult);
                 processing = false;
                 activeJob = null;
                 activeCancellation = null;
@@ -483,8 +564,10 @@ public class MainActivity extends AppCompatActivity {
     private void cancelActiveVideo() {
         if (activeCancellation != null && activeCancellation.compareAndSet(false, true)) {
             btnCancel.setEnabled(false);
+            btnCancelPreview.setEnabled(false);
             tvStatus.setText("Canceling " + (activeJob != null ? activeJob.name : "video")
                     + " after the current frame...");
+            tvPreviewStatus.setText("Canceling after the current frame...");
         }
     }
 
@@ -601,6 +684,10 @@ public class MainActivity extends AppCompatActivity {
         if (activeCancellation != null) {
             activeCancellation.set(true);
         }
+        if (previewBitmap != null && !previewBitmap.isRecycled()) {
+            previewBitmap.recycle();
+            previewBitmap = null;
+        }
         super.onDestroy();
         estimateExecutor.shutdownNow();
         processingExecutor.shutdownNow();
@@ -619,6 +706,16 @@ public class MainActivity extends AppCompatActivity {
             this.outputLongEdge = outputLongEdge;
             this.qualityName = qualityName;
             this.useAiModel = useAiModel;
+        }
+    }
+
+    private static class VideoSelection {
+        final Uri uri;
+        final String name;
+
+        VideoSelection(Uri uri, String name) {
+            this.uri = uri;
+            this.name = name;
         }
     }
 }
